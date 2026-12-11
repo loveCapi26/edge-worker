@@ -12,6 +12,8 @@ interface Env {
   CF_TURN_KEY_SECRET?: string;
   /** Where the app lives: the setup page sends the person back there (wrangler.toml [vars]). */
   APP_URL?: string;
+  /** The server's own GitHub repository, owner/name (set by the update workflow in wrangler.toml). */
+  REPO?: string;
 }
 
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST', 'access-control-allow-headers': 'authorization, content-type' };
@@ -39,7 +41,7 @@ export class CapiHub extends DurableObject<Env> {
       delete: async (k) => void (await storage.delete(k)),
       list: (prefix) => storage.list({ prefix }),
     };
-    this.hub = new Hub(store, () => ctx.getWebSockets().map((ws) => this.sock(ws)), undefined, { turn: !!(env.CF_TURN_KEY_ID && env.CF_TURN_KEY_SECRET) });
+    this.hub = new Hub(store, () => ctx.getWebSockets().map((ws) => this.sock(ws)), undefined, { turn: !!(env.CF_TURN_KEY_ID && env.CF_TURN_KEY_SECRET), repo: env.REPO });
   }
 
   private sock(ws: WebSocket): Sock {

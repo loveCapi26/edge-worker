@@ -79,7 +79,7 @@ const sockOf = (e: { ws: WebSocket; meta: SockMeta }): Sock => ({
     e.meta = m;
   },
 });
-const hub = new Hub(store, () => [...sockets].map(sockOf), undefined, { turn: HAS_TURN });
+const hub = new Hub(store, () => [...sockets].map(sockOf), undefined, { turn: HAS_TURN, repo: process.env.REPO });
 setInterval(() => void hub.cleanup(), 3_600_000);
 
 const notFound = (res: http.ServerResponse) => {

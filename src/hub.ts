@@ -90,9 +90,10 @@ export interface Config {
  *   1 — first template (no version in hello)
  *   2 — messages wait for an offline friend (mode in hello, files up to 5 MB, order of what waits)
  *   3 — call rooms: pipe-left when a socket goes; version and caps in hello
+ *   4 — hello tells the server's GitHub repository (the app's «Оновити сервер» opens it in one tap)
  */
-export const SERVER_VERSION = 3;
-export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left'];
+export const SERVER_VERSION = 4;
+export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'repo'];
 
 export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
 
@@ -138,11 +139,12 @@ export class Hub {
   sockets: () => Iterable<Sock>;
   now: () => number;
   /** What this deployment can do besides the basics (told to the owner). */
-  features: { turn: boolean };
+  /** turn: TURN is set up; repo: the server's own GitHub repository (written by the update workflow). */
+  features: { turn: boolean; repo?: string };
   /** Pipe traffic per key in the current minute (memory only: a restart forgets it). */
   private pipeUse = new Map<string, { minute: number; bytes: number }>();
 
-  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean } = { turn: false }) {
+  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; repo?: string } = { turn: false }) {
     this.store = store;
     this.sockets = sockets;
     this.now = now;
@@ -225,7 +227,7 @@ export class Hub {
       case 'hello': {
         // Everyone learns whether messages wait here (and how long): the app shows it plainly.
         const cfg = await this.config();
-        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
+        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, repo: this.features.repo || undefined, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
       }
       case 'pipe': {
         const room = typeof m.room === 'string' && ROOM.test(m.room) ? m.room : null;
