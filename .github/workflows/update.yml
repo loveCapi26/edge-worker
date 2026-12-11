@@ -1,0 +1,28 @@
+# Keeps this server up to date with the template (loveCapi26/edge-worker): once a day and with
+# «Run workflow» on the Actions tab. It commits the new code; Cloudflare (Workers Builds) then
+# deploys it by itself. The worker's name (its address), its secrets and its data stay as they are.
+name: Update server
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    if: github.repository != 'loveCapi26/edge-worker'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the template's code
+        run: |
+          git clone --depth 1 https://github.com/loveCapi26/edge-worker.git "$RUNNER_TEMP/template"
+          sh "$RUNNER_TEMP/template/scripts/update.sh" "$RUNNER_TEMP/template" .
+      - name: Commit if anything changed
+        run: |
+          git add -A src node scripts package.json package-lock.json wrangler.toml
+          if git diff --cached --quiet; then echo "Already up to date"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update server from the template"
+          git push

@@ -83,6 +83,17 @@ export interface Config {
   turnTtl: number;
 }
 
+/**
+ * The server's version, told in hello with what it can do. The app compares it with what a feature
+ * needs and says «Сервер потребує оновлення» instead of pretending it works. Raise it with every
+ * change the app relies on, and add the capability.
+ *   1 — first template (no version in hello)
+ *   2 — messages wait for an offline friend (mode in hello, files up to 5 MB, order of what waits)
+ *   3 — call rooms: pipe-left when a socket goes; version and caps in hello
+ */
+export const SERVER_VERSION = 3;
+export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left'];
+
 export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
 
 /** Room of a call pipe: 16 random bytes in hex. */
@@ -211,8 +222,11 @@ export class Hub {
     }
 
     switch (m.op) {
-      case 'hello':
-        return reply({ op: 'hello', ref, role: sock.meta.role, config: sock.meta.role === 'owner' ? await this.config() : undefined, turn: this.features.turn });
+      case 'hello': {
+        // Everyone learns whether messages wait here (and how long): the app shows it plainly.
+        const cfg = await this.config();
+        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
+      }
       case 'pipe': {
         const room = typeof m.room === 'string' && ROOM.test(m.room) ? m.room : null;
         if (!room) return reply({ op: 'error', ref, error: 'bad room' });
@@ -245,7 +259,9 @@ export class Hub {
         // Whatever waited for these boxes.
         await this.cleanup();
         for (const box of boxes) {
-          for (const kept of (await this.store.list<Kept>(`msg:${box}:`)).values()) reply({ op: 'msg', id: kept.id, box: kept.box, data: kept.data });
+          // In the order they came: a message before the parts of its file.
+        const kept = [...(await this.store.list<Kept>(`msg:${box}:`)).values()].sort((a, b) => a.at - b.at);
+        for (const k of kept) reply({ op: 'msg', id: k.id, box: k.box, data: k.data });
         }
         return reply({ op: 'listening', ref, n: boxes.length });
       }
@@ -309,7 +325,8 @@ export class Hub {
           totalBytes: typeof c.totalBytes === 'number' ? Math.min(Math.max(1024 * 1024, c.totalBytes), 1024 * 1024 * 1024) : cur.totalBytes,
         };
         await this.store.put('config', next);
-        if (next.mode === 'nostore') await this.wipe();
+        // Switched off: nothing new is kept, but what waits is not lost (picked up or expires).
+        for (const s of this.sockets()) if (s.meta.kind === 'hub') s.send(JSON.stringify({ op: 'mode', wait: next.mode === 'wait', keepDays: next.keepDays }));
         return reply({ op: 'config', ref, config: next });
       }
       case 'wipe':
@@ -317,6 +334,13 @@ export class Hub {
         return reply({ op: 'ok', ref });
     }
     return reply({ op: 'error', ref, error: 'unknown op' });
+  }
+
+  /** A socket closed (or a frozen phone dropped): the others in its call rooms learn it at once. */
+  gone(sock: Sock): void {
+    for (const room of sock.meta.rooms ?? []) {
+      for (const s of this.sockets()) if (s.meta.id !== sock.meta.id && s.meta.rooms?.includes(room)) s.send(JSON.stringify({ op: 'pipe-left', room }));
+    }
   }
 
   /**
@@ -538,6 +562,9 @@ export function setupPage(appUrl: string, origin: string): string {
 <main style="max-width:26em;padding:24px;text-align:center"><h1 style="font-size:1.4em">Сервер готовий</h1>
 <p>Натисни кнопку: застосунок відкриється і підключить цей сервер як твій.</p>
 <p><a href="${link}" style="display:inline-block;padding:14px 24px;border-radius:12px;background:#3a5bd9;color:#fff;text-decoration:none;font-weight:600">Повернутися в застосунок</a></p>
+<p style="font-size:.95em">Застосунок на iPhone відкрито з екрана «Додому»? Кнопка відкриє Safari, а не його. Тоді скопіюй адресу й встав її в застосунку: Налаштування → «Сервер для зв’язку» → «Вставити адресу».</p>
+<p><code id="a" style="display:block;padding:10px;border-radius:8px;background:#fff;border:1px solid #ccd;word-break:break-all;font-size:.85em">${origin.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code>
+<button onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('a').textContent).then(function(){this.textContent='Скопійовано'}.bind(this))" style="margin-top:8px;padding:10px 18px;border-radius:10px;border:1px solid #3a5bd9;background:#fff;color:#3a5bd9;font:inherit">Скопіювати адресу</button></p>
 <p style="font-size:.85em;color:#666">Сторінка працює лише до першого підключення і не довше доби.</p></main></body></html>`;
 }
 

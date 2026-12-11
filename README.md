@@ -11,6 +11,12 @@ A small personal server for staying in touch with friends: it connects devices, 
 
 Runs on the Cloudflare free plan (Workers + one Durable Object). Request logs are off.
 
+## Updates
+
+New servers update themselves: `.github/workflows/update.yml` takes the template's code once a day (or when you press **Run workflow** on the **Actions** tab), commits it, and Cloudflare deploys it. The worker's name (its address), secrets and stored data stay as they are.
+
+A server deployed before this file existed gets it once: on GitHub, in your server's repository, **Add file → Create new file**, name it `.github/workflows/update.yml`, paste the content of [this file](https://github.com/loveCapi26/edge-worker/blob/main/.github/workflows/update.yml), **Commit changes**. Then **Actions → Update server → Run workflow**.
+
 ## Optional: TURN for calls
 
 ```

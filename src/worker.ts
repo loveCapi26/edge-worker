@@ -131,7 +131,12 @@ export class CapiHub extends DurableObject<Env> {
     await this.hub.onMessage(this.sock(ws), message);
   }
 
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.hub.gone(this.sock(ws));
+  }
+
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    this.hub.gone(this.sock(ws));
     try {
       ws.close(code, 'bye');
     } catch {
