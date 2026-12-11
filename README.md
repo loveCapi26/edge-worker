@@ -13,9 +13,7 @@ Runs on the Cloudflare free plan (Workers + one Durable Object). Request logs ar
 
 ## Updates
 
-New servers update themselves: `.github/workflows/update.yml` takes the template's code right after it is added, once a day, and when you press **Run workflow** on the **Actions** tab, commits it, and Cloudflare deploys it. The worker's name (its address), secrets and stored data stay as they are.
-
-A server deployed before this file existed gets it once: on GitHub, in your server's repository, **Add file → Create new file**, name it `.github/workflows/update.yml`, paste the content of [this file](https://github.com/loveCapi26/edge-worker/blob/main/.github/workflows/update.yml), **Commit changes**. It runs at once. The Capi app does this for you: «Сервер для зв’язку → Оновити сервер» opens the file already filled in.
+The server updates itself from the owner's app: the app carries the server's code signed with the release key, hands it over the owner's channel, and the server checks the signature and installs it (on Cloudflare through the API with a token the owner gives once; it stays only on the server). The address and the data stay. No GitHub step is needed.
 
 ## Optional: TURN for calls
 

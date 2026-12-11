@@ -90,10 +90,19 @@ export interface Config {
  *   1 — first template (no version in hello)
  *   2 — messages wait for an offline friend (mode in hello, files up to 5 MB, order of what waits)
  *   3 — call rooms: pipe-left when a socket goes; version and caps in hello
- *   4 — hello tells the server's GitHub repository (the app's «Оновити сервер» opens it in one tap)
+ *   5 — updates itself: the owner's app hands over the signed code (update, update-token)
  */
-export const SERVER_VERSION = 4;
-export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'repo'];
+/** How a deployment installs new code (Cloudflare API, or a file next to the Node server). */
+export interface Updater {
+  target: ReleaseTarget;
+  /** It has what it needs (on Cloudflare: the owner's token). */
+  ready(): Promise<boolean>;
+  setToken?(token: string, account?: string): Promise<void>;
+  install(code: Uint8Array, version: number): Promise<void>;
+}
+
+export const SERVER_VERSION = 5;
+export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'self-update'];
 
 export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
 
@@ -139,16 +148,22 @@ export class Hub {
   sockets: () => Iterable<Sock>;
   now: () => number;
   /** What this deployment can do besides the basics (told to the owner). */
-  /** turn: TURN is set up; repo: the server's own GitHub repository (written by the update workflow). */
-  features: { turn: boolean; repo?: string };
+  /** turn: TURN is set up; updater: how this deployment installs new code (core/update). */
+  features: { turn: boolean; updater?: Updater; releaseKey?: string };
   /** Pipe traffic per key in the current minute (memory only: a restart forgets it). */
   private pipeUse = new Map<string, { minute: number; bytes: number }>();
 
-  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; repo?: string } = { turn: false }) {
+  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; updater?: Updater; releaseKey?: string } = { turn: false }) {
     this.store = store;
     this.sockets = sockets;
     this.now = now;
     this.features = features;
+  }
+
+  /** For the owner's hello: whether this server can update itself, and whether it is set up to. */
+  private async updateInfo(): Promise<{ target: string; ready: boolean } | undefined> {
+    const u = this.features.updater;
+    return u ? { target: u.target, ready: await u.ready().catch(() => false) } : undefined;
   }
 
   async config(): Promise<Config> {
@@ -227,7 +242,7 @@ export class Hub {
       case 'hello': {
         // Everyone learns whether messages wait here (and how long): the app shows it plainly.
         const cfg = await this.config();
-        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, repo: this.features.repo || undefined, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
+        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, update: sock.meta.role === 'owner' ? await this.updateInfo() : undefined, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
       }
       case 'pipe': {
         const room = typeof m.room === 'string' && ROOM.test(m.room) ? m.room : null;
@@ -313,6 +328,36 @@ export class Hub {
         if (row && member && row.by !== sock.meta.key) return reply({ op: 'error', ref, error: 'not yours' });
         if (row) await this.store.put('key:' + row.hash, { ...row, revoked: this.now() });
         return reply({ op: 'ok', ref });
+      }
+      case 'update-token': {
+        // The owner's Cloudflare token for updates: checked, then kept only here.
+        const u = this.features.updater;
+        if (!u?.setToken || typeof m.token !== 'string' || m.token.length > 400) return reply({ op: 'error', ref, error: 'no updater' });
+        try {
+          await u.setToken(m.token.trim(), typeof m.account === 'string' ? m.account.trim() : undefined);
+          return reply({ op: 'ok', ref, update: await this.updateInfo() });
+        } catch (e) {
+          return reply({ op: 'error', ref, error: (e as { why?: string }).why ?? 'token' });
+        }
+      }
+      case 'update': {
+        // New code from the owner's app: signed with the release key, only a newer version, not in a call.
+        const u = this.features.updater;
+        if (!u) return reply({ op: 'error', ref, error: 'no updater' });
+        const version = Number(m.version);
+        if (!Number.isInteger(version) || version <= SERVER_VERSION) return reply({ op: 'error', ref, error: 'old' });
+        if (typeof m.code !== 'string' || typeof m.sig !== 'string' || m.code.length > 4_000_000) return reply({ op: 'error', ref, error: 'bad' });
+        const code = b64bytes(m.code);
+        if (!(await verifyRelease(u.target, version, code, m.sig, this.features.releaseKey))) return reply({ op: 'error', ref, error: 'signature' });
+        if ([...this.sockets()].some((s) => (s.meta.rooms?.length ?? 0) > 0)) return reply({ op: 'error', ref, error: 'busy' });
+        if (!(await u.ready())) return reply({ op: 'error', ref, error: 'no token' });
+        try {
+          await u.install(code, version);
+        } catch (e) {
+          return reply({ op: 'error', ref, error: (e as { why?: string }).why ?? 'install' });
+        }
+        // The new code takes over: this socket closes soon; the app reconnects and hears the version.
+        return reply({ op: 'updated', ref, version });
       }
       case 'config': {
         const cur = await this.config();
@@ -609,3 +654,115 @@ export function davHeaders(get: (name: string) => string | null): Record<string,
 
 /** Only the owner and members (who use the server as their own) may pass files through. */
 export const davAllowed = (who: { role: Role } | null) => !!who && (who.role === 'owner' || who.role === 'member');
+
+// ---- self-update ------------------------------------------------------------------------------------
+// Updating the server without anyone's help (plan: «Автономне оновлення серверів „як AirPods“").
+// The app carries the server's code, signed with the release key; it hands it to its own server
+// over the owner's channel; the server checks the signature and that the version only grows, then
+// installs it: on Cloudflare through the API with the owner's token (kept only on the server), on
+// Node by writing it next to itself. The site never learns that a server exists.
+
+/** Public half of the release key (Ed25519, raw, hex). The private half never enters the repository. */
+export const RELEASE_PUBLIC_KEY = '5fbc98aef8b12caab2749dca80fa0f9188ea45c7402b3197cc8278e1764f1d80';
+
+export type ReleaseTarget = 'worker' | 'node';
+
+const hexBytes = (h: string): BufferSource => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
+export const b64bytes = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+export function bytesB64(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** What the signature covers: the kind of server, the version and every byte of the code. */
+export function releaseMessage(target: ReleaseTarget, version: number, code: Uint8Array): Uint8Array {
+  const head = new TextEncoder().encode(`capi-server-release\n${target}\n${version}\n`);
+  const out = new Uint8Array(head.length + code.length);
+  out.set(head);
+  out.set(code, head.length);
+  return out;
+}
+
+export async function verifyRelease(target: ReleaseTarget, version: number, code: Uint8Array, sigB64: string, publicKeyHex = RELEASE_PUBLIC_KEY): Promise<boolean> {
+  try {
+    const key = await crypto.subtle.importKey('raw', hexBytes(publicKeyHex), { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, b64bytes(sigB64) as BufferSource, releaseMessage(target, version, code) as BufferSource);
+  } catch {
+    return false;
+  }
+}
+
+// ---- Cloudflare API ------------------------------------------------------------------------------
+
+export const CF_API = 'https://api.cloudflare.com/client/v4';
+/** As in wrangler.toml: the same date keeps the same behaviour. */
+export const COMPATIBILITY_DATE = '2026-11-01';
+
+/** A request to the API: straight from the server, or (the first update of an old server) through its /dav. */
+export type CfSend = (url: string, init: { method: string; headers: Record<string, string>; body?: ArrayBuffer }) => Promise<{ status: number; json(): Promise<unknown> }>;
+
+export type CfError = 'token' | 'account' | 'script' | 'upload' | 'network';
+export class CfFail extends Error {
+  readonly why: CfError;
+  // No parameter properties: Node runs this file by stripping types only.
+  constructor(why: CfError, detail = '') {
+    super(why + (detail ? ': ' + detail : ''));
+    this.why = why;
+  }
+}
+
+type CfAnswer<T> = { success?: boolean; result?: T; errors?: { message?: string }[] };
+
+async function call<T>(send: CfSend, token: string, method: string, path: string, why: CfError, body?: { bytes: ArrayBuffer; type: string }): Promise<T> {
+  let r: { status: number; json(): Promise<unknown> };
+  try {
+    r = await send(CF_API + path, { method, headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': body.type } : {}) }, body: body?.bytes });
+  } catch (e) {
+    throw new CfFail('network', String(e));
+  }
+  const a = (await r.json().catch(() => ({}))) as CfAnswer<T>;
+  if (r.status >= 300 || a.success === false) throw new CfFail(why, `${r.status} ${a.errors?.map((e) => e.message).join('; ') ?? ''}`);
+  return a.result as T;
+}
+
+/** The token works, and which account it is for (asked only if the token sees several). */
+export async function cfCheck(send: CfSend, token: string, script: string, account?: string): Promise<{ account: string }> {
+  const t = await call<{ status?: string }>(send, token, 'GET', '/user/tokens/verify', 'token');
+  if (t?.status && t.status !== 'active') throw new CfFail('token', t.status);
+  let acc = account;
+  if (!acc) {
+    const list = await call<{ id: string }[]>(send, token, 'GET', '/accounts', 'account').catch(() => []);
+    if (list.length !== 1) throw new CfFail('account', String(list.length));
+    acc = list[0].id;
+  }
+  // The worker is there and the token may touch it.
+  await call(send, token, 'GET', `/accounts/${acc}/workers/scripts/${script}/settings`, 'script');
+  return { account: acc };
+}
+
+/**
+ * Puts the new code in place of the worker's: the same name (the address), the same Durable Object
+ * class and binding (the data stays: no migration is sent), secrets kept (TURN keys). Either it all
+ * lands or nothing changes: a failed upload leaves the running version as it was.
+ */
+export async function cfUpload(send: CfSend, o: { token: string; account: string; script: string; code: Uint8Array; appUrl?: string }): Promise<void> {
+  const metadata = {
+    main_module: 'worker.js',
+    compatibility_date: COMPATIBILITY_DATE,
+    bindings: [{ type: 'durable_object_namespace', name: 'HUB', class_name: 'CapiHub' }, ...(o.appUrl ? [{ type: 'plain_text', name: 'APP_URL', text: o.appUrl }] : [])],
+    keep_bindings: ['secret_text'],
+    observability: { enabled: false },
+  };
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  form.append('worker.js', new Blob([o.code as BlobPart], { type: 'application/javascript+module' }), 'worker.js');
+  const req = new Response(form);
+  const type = req.headers.get('content-type') ?? 'multipart/form-data';
+  await call(send, o.token, 'PUT', `/accounts/${o.account}/workers/scripts/${o.script}`, 'upload', { bytes: await req.arrayBuffer(), type });
+}
+
+/** The worker's name from its address on workers.dev (it is the script's name). */
+export function scriptFromHost(host: string): string {
+  return host.endsWith('.workers.dev') ? host.split('.')[0] : '';
+}
