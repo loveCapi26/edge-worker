@@ -4,7 +4,7 @@
 //   npx wrangler secret put CF_TURN_KEY_ID      — the key ID
 //   npx wrangler secret put CF_TURN_KEY_SECRET  — the key secret (API token)
 import { DurableObject } from 'cloudflare:workers';
-import { cfCheck, CfFail, cfUpload, scriptFromHost, cloudflareTurn, type CfSend, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, setupPage, type Sock, type SockMeta, type Store } from './hub';
+import { CfFail, cloudflareTurn, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, setupPage, type Sock, type SockMeta, type Store } from './hub';
 
 interface Env {
   HUB: DurableObjectNamespace<CapiHub>;
@@ -39,23 +39,16 @@ export class CapiHub extends DurableObject<Env> {
       delete: async (k) => void (await storage.delete(k)),
       list: (prefix) => storage.list({ prefix }),
     };
-    // Self-update: the owner's app hands over signed code; it goes in through the Cloudflare API
-    // with the owner's token, which lives only here (Durable Object storage).
-    type CfUpdate = { token: string; account: string; script: string };
-    const send: CfSend = (u, i) => fetch(u, i);
+    // Updates: the owner's app keeps the Cloudflare token and puts the new code in through /dav
+    // itself, so the token never stays here. A token kept by version 5 or 6 is wiped at start.
+    ctx.blockConcurrencyWhile(async () => {
+      await storage.delete(['cfUpdate', 'selfHost']);
+    });
     const updater: Updater = {
       target: 'worker',
-      ready: async () => !!(await storage.get<CfUpdate>('cfUpdate')),
-      setToken: async (token, account) => {
-        const script = scriptFromHost((await storage.get<string>('selfHost')) ?? '');
-        if (!script) throw new CfFail('script', 'not on workers.dev');
-        const r = await cfCheck(send, token, script, account);
-        await storage.put('cfUpdate', { token, account: r.account, script } satisfies CfUpdate);
-      },
-      install: async (code) => {
-        const c = await storage.get<CfUpdate>('cfUpdate');
-        if (!c) throw new CfFail('token');
-        await cfUpload(send, { ...c, code, appUrl: env.APP_URL });
+      ready: async () => false,
+      install: async () => {
+        throw new CfFail('token', 'the owner\'s app puts new code in');
       },
     };
     this.hub = new Hub(store, () => ctx.getWebSockets().map((ws) => this.sock(ws)), undefined, { turn: !!(env.CF_TURN_KEY_ID && env.CF_TURN_KEY_SECRET), updater });
@@ -85,8 +78,6 @@ export class CapiHub extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    // Its own address: the worker's name, which the update needs (sockets wake without a request).
-    if ((await this.ctx.storage.get<string>('selfHost')) !== url.hostname) await this.ctx.storage.put('selfHost', url.hostname);
     // Daily clean-up of what nobody picked up.
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 86_400_000);
 

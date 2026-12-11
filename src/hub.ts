@@ -91,17 +91,22 @@ export interface Config {
  *   2 — messages wait for an offline friend (mode in hello, files up to 5 MB, order of what waits)
  *   3 — call rooms: pipe-left when a socket goes; version and caps in hello
  *   5 — updates itself: the owner's app hands over the signed code (update, update-token)
+ *   6 — the update is hardened: a one-time number per update, the highest version kept, a limit
+ *       on tries, strict fields, the release keys can be replaced with the backup key
+ *   7 — the Cloudflare token never reaches the server: the owner's app keeps it and puts the new
+ *       code in through /dav itself; update-check says whether a call is on; update-token is gone
+ *       and a token stored by version 5 or 6 (cfUpdate) is wiped at start
  */
 /** How a deployment installs new code (Cloudflare API, or a file next to the Node server). */
 export interface Updater {
   target: ReleaseTarget;
-  /** It has what it needs (on Cloudflare: the owner's token). */
+  /** It installs code handed over the owner's channel (Node). On Cloudflare: false, the owner's app puts it in. */
   ready(): Promise<boolean>;
-  setToken?(token: string, account?: string): Promise<void>;
-  install(code: Uint8Array, version: number): Promise<void>;
+  /** sig and key: what the code was checked with (the Node launcher checks the file again before running it). */
+  install(code: Uint8Array, version: number, proof: { sig: string; key: string }): Promise<void>;
 }
 
-export const SERVER_VERSION = 5;
+export const SERVER_VERSION = 7;
 export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'self-update'];
 
 export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
@@ -149,11 +154,11 @@ export class Hub {
   now: () => number;
   /** What this deployment can do besides the basics (told to the owner). */
   /** turn: TURN is set up; updater: how this deployment installs new code (core/update). */
-  features: { turn: boolean; updater?: Updater; releaseKey?: string };
+  features: { turn: boolean; updater?: Updater; releaseKey?: string; releaseBackupKey?: string };
   /** Pipe traffic per key in the current minute (memory only: a restart forgets it). */
   private pipeUse = new Map<string, { minute: number; bytes: number }>();
 
-  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; updater?: Updater; releaseKey?: string } = { turn: false }) {
+  constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; updater?: Updater; releaseKey?: string; releaseBackupKey?: string } = { turn: false }) {
     this.store = store;
     this.sockets = sockets;
     this.now = now;
@@ -161,9 +166,33 @@ export class Hub {
   }
 
   /** For the owner's hello: whether this server can update itself, and whether it is set up to. */
-  private async updateInfo(): Promise<{ target: string; ready: boolean } | undefined> {
+  private async updateInfo(): Promise<{ target: string; ready: boolean; key: string } | undefined> {
     const u = this.features.updater;
-    return u ? { target: u.target, ready: await u.ready().catch(() => false) } : undefined;
+    return u ? { target: u.target, ready: await u.ready().catch(() => false), key: (await this.releaseKeys()).primary.slice(0, 16) } : undefined;
+  }
+
+  /** The release keys in force: built in, unless the backup key has replaced them since. */
+  private async releaseKeys(): Promise<ReleaseKeys> {
+    const k = await this.store.get<ReleaseKeys & { seq: number }>('releaseKeys');
+    if (k && HEX32.test(k.primary) && HEX32.test(k.backup)) return k;
+    return this.features.releaseKey ? { primary: this.features.releaseKey, backup: this.features.releaseBackupKey ?? RELEASE_BACKUP_KEY } : { primary: RELEASE_PUBLIC_KEY, backup: RELEASE_BACKUP_KEY };
+  }
+
+  private installing = false;
+
+  /** One-time numbers for updates (a minute each): a captured update cannot be sent again. */
+  private nonces = new Map<string, number>();
+
+  /**
+   * Tries of update ops: at most UPDATE_TRIES an hour, counted in storage (a restart does not reset
+   * it), checked before anything in the message is looked at.
+   */
+  private async updateTry(): Promise<boolean> {
+    const now = this.now();
+    const tries = ((await this.store.get<number[]>('updateTries')) ?? []).filter((t) => typeof t === 'number' && now - t < 3_600_000);
+    if (tries.length >= UPDATE_TRIES) return false;
+    await this.store.put('updateTries', [...tries, now]);
+    return true;
   }
 
   async config(): Promise<Config> {
@@ -329,35 +358,63 @@ export class Hub {
         if (row) await this.store.put('key:' + row.hash, { ...row, revoked: this.now() });
         return reply({ op: 'ok', ref });
       }
-      case 'update-token': {
-        // The owner's Cloudflare token for updates: checked, then kept only here.
-        const u = this.features.updater;
-        if (!u?.setToken || typeof m.token !== 'string' || m.token.length > 400) return reply({ op: 'error', ref, error: 'no updater' });
-        try {
-          await u.setToken(m.token.trim(), typeof m.account === 'string' ? m.account.trim() : undefined);
-          return reply({ op: 'ok', ref, update: await this.updateInfo() });
-        } catch (e) {
-          return reply({ op: 'error', ref, error: (e as { why?: string }).why ?? 'token' });
-        }
+      case 'update-check': {
+        // Before the owner's app puts new code in (through /dav on Cloudflare): not while a call is on.
+        const inCall = [...this.sockets()].some((s) => (s.meta.rooms?.length ?? 0) > 0);
+        return reply({ op: 'update-check', ref, busy: inCall || this.installing });
+      }
+      case 'update-nonce': {
+        // Step one of an update: a number that the update must carry back, once, within a minute.
+        if (!this.features.updater) return reply({ op: 'error', ref, error: 'no updater' });
+        const now = this.now();
+        for (const [n, t] of this.nonces) if (now - t > NONCE_MS) this.nonces.delete(n);
+        if (this.nonces.size >= 8) return reply({ op: 'error', ref, error: 'later' });
+        const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((x) => x.toString(16).padStart(2, '0')).join('');
+        this.nonces.set(nonce, now);
+        return reply({ op: 'update-nonce', ref, nonce });
       }
       case 'update': {
-        // New code from the owner's app: signed with the release key, only a newer version, not in a call.
+        // New code from the owner's app (the owner-only check is above). In this order, and the code
+        // stays bytes: it is never run or imported here, only handed to the installer once it checks.
         const u = this.features.updater;
         if (!u) return reply({ op: 'error', ref, error: 'no updater' });
-        const version = Number(m.version);
-        if (!Number.isInteger(version) || version <= SERVER_VERSION) return reply({ op: 'error', ref, error: 'old' });
-        if (typeof m.code !== 'string' || typeof m.sig !== 'string' || m.code.length > 4_000_000) return reply({ op: 'error', ref, error: 'bad' });
-        const code = b64bytes(m.code);
-        if (!(await verifyRelease(u.target, version, code, m.sig, this.features.releaseKey))) return reply({ op: 'error', ref, error: 'signature' });
+        if (!(await this.updateTry())) return reply({ op: 'error', ref, error: 'later' });
+        const p = parseUpdate(m, u.target);
+        if (!p) return reply({ op: 'error', ref, error: 'bad' });
+        const t = this.nonces.get(p.nonce);
+        this.nonces.delete(p.nonce);
+        if (t === undefined || this.now() - t > NONCE_MS) return reply({ op: 'error', ref, error: 'nonce' });
+        const highest = Math.max(SERVER_VERSION, (await this.store.get<number>('highestVersion')) ?? 0);
+        if (p.version <= highest) return reply({ op: 'error', ref, error: 'old' });
+        const key = (await this.releaseKeys()).primary;
+        if (!(await verifyRelease(u.target, p.version, p.code, p.sig, key))) return reply({ op: 'error', ref, error: 'signature' });
         if ([...this.sockets()].some((s) => (s.meta.rooms?.length ?? 0) > 0)) return reply({ op: 'error', ref, error: 'busy' });
+        if (this.installing) return reply({ op: 'error', ref, error: 'busy' });
         if (!(await u.ready())) return reply({ op: 'error', ref, error: 'no token' });
+        this.installing = true;
         try {
-          await u.install(code, version);
+          await u.install(p.code, p.version, { sig: p.sig, key });
         } catch (e) {
-          return reply({ op: 'error', ref, error: (e as { why?: string }).why ?? 'install' });
+          return reply({ op: 'error', ref, error: e instanceof CfFail ? e.why : 'install' });
+        } finally {
+          this.installing = false;
         }
+        // Never back below this, even if the new code falls and the old one runs again.
+        await this.store.put('highestVersion', p.version);
         // The new code takes over: this socket closes soon; the app reconnects and hears the version.
-        return reply({ op: 'updated', ref, version });
+        return reply({ op: 'updated', ref, version: p.version });
+      }
+      case 'release-keys': {
+        // The release keys replaced (the working key stolen or lost): only the backup key signs this.
+        if (!(await this.updateTry())) return reply({ op: 'error', ref, error: 'later' });
+        if (!onlyFields(m, ['op', 'ref', 'primary', 'backup', 'seq', 'sig']) || !HEX32.test(String(m.primary)) || !HEX32.test(String(m.backup)) || !Number.isSafeInteger(m.seq) || (m.seq as number) < 1 || typeof m.sig !== 'string' || !SIG64.test(m.sig)) return reply({ op: 'error', ref, error: 'bad' });
+        const cur = await this.releaseKeys();
+        const seq = (await this.store.get<{ seq: number }>('releaseKeys'))?.seq ?? 0;
+        if ((m.seq as number) <= seq) return reply({ op: 'error', ref, error: 'old' });
+        const next = { primary: m.primary as string, backup: m.backup as string, seq: m.seq as number };
+        if (!(await verifyKeys(next, m.sig, cur.backup))) return reply({ op: 'error', ref, error: 'signature' });
+        await this.store.put('releaseKeys', next);
+        return reply({ op: 'ok', ref });
       }
       case 'config': {
         const cur = await this.config();
@@ -662,10 +719,23 @@ export const davAllowed = (who: { role: Role } | null) => !!who && (who.role ===
 // installs it: on Cloudflare through the API with the owner's token (kept only on the server), on
 // Node by writing it next to itself. The site never learns that a server exists.
 
-/** Public half of the release key (Ed25519, raw, hex). The private half never enters the repository. */
+/**
+ * The release keys (Ed25519, raw, hex). The working key signs every release; the backup key is kept
+ * apart and offline and signs only one thing: replacing both keys (op release-keys), if the working
+ * key is stolen or lost. The private halves never enter the repository, the site or CI.
+ */
 export const RELEASE_PUBLIC_KEY = '5fbc98aef8b12caab2749dca80fa0f9188ea45c7402b3197cc8278e1764f1d80';
+export const RELEASE_BACKUP_KEY = 'c10b392c680cd6104b0310803964d4016f791e54abbded14aba1bd63d9fd903d';
+export type ReleaseKeys = { primary: string; backup: string };
 
 export type ReleaseTarget = 'worker' | 'node';
+/** The biggest code an update may carry (the release is about 32 KB). */
+export const UPDATE_MAX_BYTES = 1_000_000;
+const UPDATE_TRIES = 6;
+const NONCE_MS = 60_000;
+const HEX32 = /^[0-9a-f]{64}$/;
+const SIG64 = /^[A-Za-z0-9+/]{86}==$/;
+const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const hexBytes = (h: string): BufferSource => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
 export const b64bytes = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -674,24 +744,61 @@ export function bytesB64(b: Uint8Array): string {
   for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
   return btoa(s);
 }
+const codeHash = async (b: Uint8Array) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', b as BufferSource)));
 
-/** What the signature covers: the kind of server, the version and every byte of the code. */
-export function releaseMessage(target: ReleaseTarget, version: number, code: Uint8Array): Uint8Array {
+/** Exactly these fields and no others. */
+export function onlyFields(m: Record<string, unknown>, allowed: string[]): boolean {
+  return Object.keys(m).every((k) => allowed.includes(k)) && (m.ref === undefined || (typeof m.ref === 'string' && m.ref.length <= 64));
+}
+
+/** The update message, strictly: anything else in it, or anything of the wrong form, is refused. */
+export function parseUpdate(m: Record<string, unknown>, target: ReleaseTarget): { version: number; code: Uint8Array; sig: string; nonce: string } | null {
+  if (!onlyFields(m, ['op', 'ref', 'target', 'version', 'code', 'sig', 'nonce'])) return null;
+  if (m.target !== target || !Number.isSafeInteger(m.version) || (m.version as number) < 1 || (m.version as number) > 1_000_000) return null;
+  if (typeof m.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(m.nonce) || typeof m.sig !== 'string' || !SIG64.test(m.sig)) return null;
+  // Size before decoding: the base64 text of 1 MB is 4/3 of it.
+  if (typeof m.code !== 'string' || m.code.length === 0 || m.code.length > Math.ceil(UPDATE_MAX_BYTES / 3) * 4 || m.code.length % 4 !== 0 || !B64.test(m.code)) return null;
+  const code = b64bytes(m.code);
+  if (code.length > UPDATE_MAX_BYTES) return null;
+  return { version: m.version as number, code, sig: m.sig, nonce: m.nonce };
+}
+
+/**
+ * What the signature covers: what it is (a Capi server release), the kind of server, the version
+ * and the SHA-256 of the code. A signature does not move to another kind, version or code.
+ */
+export async function releaseMessage(target: ReleaseTarget, version: number, code: Uint8Array): Promise<Uint8Array> {
+  return new TextEncoder().encode(`capi-server-release-v2\n${target}\n${version}\n${await codeHash(code)}\n`);
+}
+/** Version 5 servers check this older form (the code's bytes follow the header). */
+export function releaseMessageV1(target: ReleaseTarget, version: number, code: Uint8Array): Uint8Array {
   const head = new TextEncoder().encode(`capi-server-release\n${target}\n${version}\n`);
   const out = new Uint8Array(head.length + code.length);
   out.set(head);
   out.set(code, head.length);
   return out;
 }
+export const keysMessage = (k: ReleaseKeys & { seq: number }) => new TextEncoder().encode(`capi-release-keys\n${k.primary}\n${k.backup}\n${k.seq}\n`);
 
-export async function verifyRelease(target: ReleaseTarget, version: number, code: Uint8Array, sigB64: string, publicKeyHex = RELEASE_PUBLIC_KEY): Promise<boolean> {
+async function edVerify(publicKeyHex: string, sigB64: string, msg: Uint8Array): Promise<boolean> {
   try {
+    if (!HEX32.test(publicKeyHex) || !SIG64.test(sigB64)) return false;
     const key = await crypto.subtle.importKey('raw', hexBytes(publicKeyHex), { name: 'Ed25519' }, false, ['verify']);
-    return await crypto.subtle.verify({ name: 'Ed25519' }, key, b64bytes(sigB64) as BufferSource, releaseMessage(target, version, code) as BufferSource);
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, b64bytes(sigB64) as BufferSource, msg as BufferSource);
   } catch {
     return false;
   }
 }
+export async function verifyRelease(target: ReleaseTarget, version: number, code: Uint8Array, sigB64: string, publicKeyHex = RELEASE_PUBLIC_KEY): Promise<boolean> {
+  return edVerify(publicKeyHex, sigB64, await releaseMessage(target, version, code));
+}
+export const verifyKeys = (k: ReleaseKeys & { seq: number }, sigB64: string, backupHex: string) => edVerify(backupHex, sigB64, keysMessage(k));
+
+/** A Cloudflare API token: letters, digits, - and _ only (nothing that could end a header). */
+export const cfTokenOk = (t: unknown): t is string => typeof t === 'string' && /^[A-Za-z0-9_-]{30,200}$/.test(t);
+export const cfAccountOk = (a: unknown): a is string => typeof a === 'string' && /^[0-9a-f]{32}$/.test(a);
+/** A worker's name as Cloudflare allows it. */
+export const scriptNameOk = (n: unknown): n is string => typeof n === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(n);
 
 // ---- Cloudflare API ------------------------------------------------------------------------------
 
@@ -722,19 +829,25 @@ async function call<T>(send: CfSend, token: string, method: string, path: string
     throw new CfFail('network', String(e));
   }
   const a = (await r.json().catch(() => ({}))) as CfAnswer<T>;
-  if (r.status >= 300 || a.success === false) throw new CfFail(why, `${r.status} ${a.errors?.map((e) => e.message).join('; ') ?? ''}`);
+  // Only a plain success counts: an answer of any other shape is a failure, never «done».
+  if (r.status >= 300 || a?.success !== true) throw new CfFail(why, `${r.status}`);
   return a.result as T;
 }
 
 /** The token works, and which account it is for (asked only if the token sees several). */
 export async function cfCheck(send: CfSend, token: string, script: string, account?: string): Promise<{ account: string }> {
+  // The form of everything first: nothing goes out before it checks.
+  if (!cfTokenOk(token)) throw new CfFail('token', 'form');
+  if (!scriptNameOk(script)) throw new CfFail('script', 'form');
+  if (account !== undefined && !cfAccountOk(account)) throw new CfFail('account', 'form');
   const t = await call<{ status?: string }>(send, token, 'GET', '/user/tokens/verify', 'token');
-  if (t?.status && t.status !== 'active') throw new CfFail('token', t.status);
+  if (t?.status !== 'active') throw new CfFail('token', 'status');
   let acc = account;
   if (!acc) {
-    const list = await call<{ id: string }[]>(send, token, 'GET', '/accounts', 'account').catch(() => []);
-    if (list.length !== 1) throw new CfFail('account', String(list.length));
-    acc = list[0].id;
+    const list = await call<unknown>(send, token, 'GET', '/accounts', 'account').catch(() => []);
+    // Cloudflare's answer is read strictly too: an id of any other form is not used in a path.
+    if (!Array.isArray(list) || list.length !== 1 || !cfAccountOk((list[0] as { id?: unknown })?.id)) throw new CfFail('account', Array.isArray(list) ? String(list.length) : 'form');
+    acc = (list[0] as { id: string }).id;
   }
   // The worker is there and the token may touch it.
   await call(send, token, 'GET', `/accounts/${acc}/workers/scripts/${script}/settings`, 'script');
@@ -747,10 +860,13 @@ export async function cfCheck(send: CfSend, token: string, script: string, accou
  * lands or nothing changes: a failed upload leaves the running version as it was.
  */
 export async function cfUpload(send: CfSend, o: { token: string; account: string; script: string; code: Uint8Array; appUrl?: string }): Promise<void> {
+  // Nothing from outside goes into the path or a header unchecked; the metadata is fixed here.
+  if (!cfTokenOk(o.token) || !cfAccountOk(o.account) || !scriptNameOk(o.script)) throw new CfFail('upload', 'form');
+  const appUrl = o.appUrl && /^https:\/\/[\w.-]+(?::\d+)?\/[\w./-]*$/.test(o.appUrl) ? o.appUrl : undefined;
   const metadata = {
     main_module: 'worker.js',
     compatibility_date: COMPATIBILITY_DATE,
-    bindings: [{ type: 'durable_object_namespace', name: 'HUB', class_name: 'CapiHub' }, ...(o.appUrl ? [{ type: 'plain_text', name: 'APP_URL', text: o.appUrl }] : [])],
+    bindings: [{ type: 'durable_object_namespace', name: 'HUB', class_name: 'CapiHub' }, ...(appUrl ? [{ type: 'plain_text', name: 'APP_URL', text: appUrl }] : [])],
     keep_bindings: ['secret_text'],
     observability: { enabled: false },
   };
@@ -764,5 +880,6 @@ export async function cfUpload(send: CfSend, o: { token: string; account: string
 
 /** The worker's name from its address on workers.dev (it is the script's name). */
 export function scriptFromHost(host: string): string {
-  return host.endsWith('.workers.dev') ? host.split('.')[0] : '';
+  const name = host.endsWith('.workers.dev') ? host.split('.')[0] : '';
+  return scriptNameOk(name) ? name : '';
 }

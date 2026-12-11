@@ -7,11 +7,11 @@
 import fs from 'node:fs';
 import nodePath from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SERVER_VERSION } from '../src/hub.ts';
+import { RELEASE_PUBLIC_KEY, SERVER_VERSION, verifyRelease } from '../src/hub.ts';
 
 const NEXT = nodePath.join(import.meta.dirname, 'next');
 const STATE = nodePath.join(NEXT, 'state.json');
-type State = { version?: number; trying?: number; ok?: number; bad?: number };
+type State = { version?: number; sig?: string; key?: string; trying?: number; ok?: number; bad?: number };
 
 function readState(): State {
   try {
@@ -21,6 +21,15 @@ function readState(): State {
   }
 }
 const writeState = (s: State) => fs.writeFileSync(STATE, JSON.stringify(s));
+
+/** The release key the server keeps after a replacement (op release-keys), from its data file. */
+function storedPrimary(): string | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(process.env.DATA ?? './capi-data.json', 'utf8')).releaseKeys?.primary;
+  } catch {
+    return undefined;
+  }
+}
 
 async function start(): Promise<void> {
   const s = readState();
@@ -34,6 +43,13 @@ async function start(): Promise<void> {
   } else if (usable) {
     writeState({ ...s, trying: v });
     try {
+      // The file is checked again before anything in it runs: a changed byte on disk, and it does not.
+      // The key: the built-in one, or the one the server used (after the release keys were replaced).
+      const code = new Uint8Array(fs.readFileSync(file));
+      const keys = [RELEASE_PUBLIC_KEY, ...(s.key && s.key === storedPrimary() ? [s.key] : [])];
+      let ok = false;
+      for (const k of keys) if (!ok && s.sig) ok = await verifyRelease('node', v, code, s.sig, k);
+      if (!ok) throw new Error('signature');
       await import(pathToFileURL(file).href);
       setTimeout(() => writeState({ ...readState(), ok: v, trying: undefined }), 30_000).unref();
       return;

@@ -90,11 +90,11 @@ const NEXT = nodePath.join(nodePath.dirname(nodePath.resolve(process.argv[1] ?? 
 const updater: Updater = {
   target: 'node',
   ready: async () => true,
-  install: async (code, version) => {
+  install: async (code, version, proof) => {
     fs.mkdirSync(NEXT, { recursive: true });
     fs.writeFileSync(nodePath.join(NEXT, 'server.tmp.mjs'), code);
     fs.renameSync(nodePath.join(NEXT, 'server.tmp.mjs'), nodePath.join(NEXT, 'server.mjs'));
-    fs.writeFileSync(nodePath.join(NEXT, 'state.json'), JSON.stringify({ version }));
+    fs.writeFileSync(nodePath.join(NEXT, 'state.json'), JSON.stringify({ version, sig: proof.sig, key: proof.key }));
     setTimeout(() => {
       server.close();
       for (const s of sockets) s.ws.terminate();
