@@ -19,7 +19,7 @@ import os from 'node:os';
 import nodePath from 'node:path';
 import { spawn } from 'node:child_process';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { cloudflareTurn, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, orderTurnUrls, setupPage, turnCredentials, type Sock, type Updater, type SockMeta, type Store } from '../src/hub.ts';
+import { cloudflareTurn, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, preflightOk, orderTurnUrls, setupPage, turnCredentials, type Sock, type Updater, type SockMeta, type Store } from '../src/hub.ts';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const DATA = process.env.DATA ?? './capi-data.json';
@@ -79,6 +79,10 @@ const sockOf = (e: { ws: WebSocket; meta: SockMeta }): Sock => ({
   save: (m) => {
     e.meta = m;
   },
+  close: (code, reason) => {
+    sockets.delete(e);
+    e.ws.close(code, reason);
+  },
 });
 /**
  * Self-update on Node: the signed code (checked by the hub) is written next to the launcher
@@ -128,7 +132,7 @@ const handler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
   if (path === '/' && req.method === 'GET' && APP_URL && !APP && (await hub.setupOpen())) {
     const host = String(req.headers.host ?? `localhost:${PORT}`);
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    return res.end(setupPage(APP_URL, `${TLS ? 'https' : 'http'}://${host}`));
+    return res.end(setupPage(APP_URL, `${TLS ? 'https' : 'http'}://${host}`, await hub.claimCode()));
   }
   if (path === '/' && req.method === 'GET' && (APP || TLS)) {
     if (APP && fs.existsSync(APP)) {
@@ -140,13 +144,14 @@ const handler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
   }
   if (path === '/dav') {
     if (req.method === 'OPTIONS') {
+      if (!preflightOk(req.headers.origin, APP_URL)) return notFound(res);
       res.writeHead(204, DAV_CORS);
       return res.end();
     }
     const who = await hub.auth(bearer(req));
     const header = (h: string) => (typeof req.headers[h] === 'string' ? (req.headers[h] as string) : null);
-    const target = davTarget(header('x-dav-url'));
-    if (!davAllowed(who) || !target || !DAV_METHODS.includes(req.method ?? '')) return notFound(res);
+    const target = davTarget(header('x-dav-url'), header('host') ?? '');
+    if (!davAllowed(who, target) || !target || !DAV_METHODS.includes(req.method ?? '')) return notFound(res);
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const c of req) {
@@ -157,7 +162,13 @@ const handler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
       }
       chunks.push(c as Buffer);
     }
-    const r = await fetch(target, { method: req.method, headers: davHeaders(header), body: req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks), redirect: 'manual' }).catch(() => null);
+    const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
+    const ab = body ? (body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer) : undefined;
+    if (!(await hub.davOk(target, req.method ?? '', ab, header('content-type'), new URL(req.url ?? '/', 'http://x').searchParams.get('release')))) {
+      res.writeHead(403, DAV_CORS);
+      return res.end();
+    }
+    const r = await fetch(target, { method: req.method, headers: davHeaders(header), body, redirect: 'manual' }).catch(() => null);
     if (!r) {
       res.writeHead(502, DAV_CORS);
       return res.end();
@@ -172,6 +183,7 @@ const handler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
   }
   if (path !== '/push' && path !== '/turn') return notFound(res);
   if (req.method === 'OPTIONS') {
+    if (!preflightOk(req.headers.origin, APP_URL)) return notFound(res);
     res.writeHead(204, cors);
     return res.end();
   }
@@ -220,8 +232,10 @@ server.on('upgrade', async (req, socket, head) => {
       if (binary) return hub.onBinary(sockOf(entry), d instanceof Buffer ? new Uint8Array(d) : Array.isArray(d) ? new Uint8Array(Buffer.concat(d)) : new Uint8Array(d));
       void hub.onMessage(sockOf(entry), d.toString()).catch(() => {});
     });
-    ws.on('close', () => sockets.delete(entry));
-    ws.on('error', () => sockets.delete(entry));
+    // The others in its call rooms learn it at once; what it listened to is forgotten.
+    const bye = () => sockets.delete(entry) && hub.gone(sockOf(entry));
+    ws.on('close', bye);
+    ws.on('error', bye);
   });
 });
 

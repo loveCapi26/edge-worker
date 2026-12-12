@@ -4,7 +4,7 @@
 //   npx wrangler secret put CF_TURN_KEY_ID      — the key ID
 //   npx wrangler secret put CF_TURN_KEY_SECRET  — the key secret (API token)
 import { DurableObject } from 'cloudflare:workers';
-import { CfFail, cloudflareTurn, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, setupPage, upgradeMeta, type Sock, type SockMeta, type Store } from './hub';
+import { CfFail, cloudflareTurn, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, readLimited, forwardPush, Hub, preflightOk, keyFromProtocols, setupPage, upgradeMeta, type Sock, type SockMeta, type Store } from './hub';
 
 interface Env {
   HUB: DurableObjectNamespace<CapiHub>;
@@ -51,6 +51,10 @@ export class CapiHub extends DurableObject<Env> {
         throw new CfFail('token', 'the owner\'s app puts new code in');
       },
     };
+    // The app's heartbeat is answered by Cloudflare itself: the server stays asleep, the phone learns
+    // whether its socket still carries anything.
+    const Pair = (globalThis as { WebSocketRequestResponsePair?: new (a: string, b: string) => unknown }).WebSocketRequestResponsePair;
+    if (Pair) (ctx as unknown as { setWebSocketAutoResponse?(p: unknown): void }).setWebSocketAutoResponse?.(new Pair('{"op":"ping"}', '{"op":"pong"}'));
     this.hub = new Hub(store, () => ctx.getWebSockets().map((ws) => this.sock(ws)), undefined, { turn: !!(env.CF_TURN_KEY_ID && env.CF_TURN_KEY_SECRET), updater });
   }
 
@@ -79,6 +83,13 @@ export class CapiHub extends DurableObject<Env> {
         }
       },
       save: (meta) => ws.serializeAttachment(meta),
+      close: (code, reason) => {
+        try {
+          ws.close(code, reason);
+        } catch {
+          /* closed */
+        }
+      },
     };
     return s;
   }
@@ -91,17 +102,19 @@ export class CapiHub extends DurableObject<Env> {
     // Right after «Deploy»: one page back to the app, until the server is claimed (or a day passes).
     if (url.pathname === '/') {
       if (request.method !== 'GET' || !this.env.APP_URL || !(await this.hub.setupOpen())) return notFound();
-      return new Response(setupPage(this.env.APP_URL, url.origin), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
+      return new Response(setupPage(this.env.APP_URL, url.origin, await this.hub.claimCode()), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
     }
 
     // WebDAV through the server, for a cloud that does not let the browser in.
     if (url.pathname === '/dav') {
-      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: DAV_CORS });
+      if (request.method === 'OPTIONS') return preflightOk(request.headers.get('origin'), this.env.APP_URL) ? new Response(null, { status: 204, headers: DAV_CORS }) : notFound();
       const who = await this.hub.auth((request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, ''));
-      const target = davTarget(request.headers.get('x-dav-url'));
-      if (!davAllowed(who) || !target || !DAV_METHODS.includes(request.method)) return notFound();
+      const target = davTarget(request.headers.get('x-dav-url'), url.host);
+      if (!davAllowed(who, target) || !target || !DAV_METHODS.includes(request.method)) return notFound();
       if (Number(request.headers.get('content-length') ?? 0) > DAV_MAX_BYTES) return new Response(null, { status: 413, headers: DAV_CORS });
-      const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
+      const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await readLimited(request.body, DAV_MAX_BYTES);
+      if (body === null) return new Response(null, { status: 413, headers: DAV_CORS });
+      if (!(await this.hub.davOk(target, request.method, body, request.headers.get('content-type'), url.searchParams.get('release')))) return new Response(null, { status: 403, headers: DAV_CORS });
       const res = await fetch(target, { method: request.method, headers: davHeaders((h) => request.headers.get(h)), body, redirect: 'manual' });
       const headers = new Headers(DAV_CORS);
       for (const h of ['etag', 'content-type', 'content-length', 'last-modified']) {
@@ -112,7 +125,7 @@ export class CapiHub extends DurableObject<Env> {
     }
 
     if (url.pathname === '/turn') {
-      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method === 'OPTIONS') return preflightOk(request.headers.get('origin'), this.env.APP_URL) ? new Response(null, { status: 204, headers: CORS }) : notFound();
       const who = await this.hub.auth((request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, ''));
       const id = this.env.CF_TURN_KEY_ID;
       const secret = this.env.CF_TURN_KEY_SECRET;
@@ -124,7 +137,7 @@ export class CapiHub extends DurableObject<Env> {
     }
 
     if (url.pathname === '/push') {
-      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method === 'OPTIONS') return preflightOk(request.headers.get('origin'), this.env.APP_URL) ? new Response(null, { status: 204, headers: CORS }) : notFound();
       const key = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
       const who = await this.hub.auth(key);
       if (!who || who.role === 'unclaimed' || request.method !== 'POST') return notFound();

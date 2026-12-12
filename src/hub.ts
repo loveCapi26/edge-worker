@@ -37,8 +37,19 @@ export interface SockMeta {
   /** SHA-256 of the key the socket came with. */
   key: string;
   role: Role;
-  boxes: string[];
+  /**
+   * What the socket listens to, when it is carried here and not in storage: sockets of versions 1-8,
+   * and a change made while the key is over its quota of writes (KEY_LISTEN_WRITES_PER_MINUTE), if
+   * it fits in the record (2 KB). When present, newer than the sock:<id> row.
+   */
+  boxes?: string[];
   subs?: Record<string, NostrFilter[]>;
+}
+
+/** What a socket listens to: kept in storage under sock:<id> (a socket's own record holds 2 KB at most on Cloudflare). */
+interface Listening {
+  boxes: string[];
+  subs: Record<string, NostrFilter[]>;
 }
 
 export interface Sock {
@@ -48,6 +59,8 @@ export interface Sock {
   sendBytes?(bytes: Uint8Array): void;
   /** Keeps the changed meta (hibernating sockets lose memory). */
   save(meta: SockMeta): void;
+  /** Closes the socket (a revoked key). */
+  close?(code: number, reason: string): void;
 }
 
 export interface KeyRow {
@@ -68,8 +81,14 @@ export const MEMBER_KEYS_MAX = 300;
 export const SETUP_MS = 24 * 3_600_000;
 
 export interface Config {
-  /** nostore: pass on to whoever listens now, nothing kept; wait: keep for an offline recipient. */
+  /**
+   * wait (the default from version 10, the user's decision): a message waits, sealed, for an offline
+   * recipient until «got», at most keepDays; nostore: only what went to someone online is kept (until
+   * «got», at most 7 days).
+   */
   mode: 'nostore' | 'wait';
+  /** Version of these settings: 2 = mode moved to «wait» once (version 10). */
+  v?: number;
   keepDays: number;
   /** Largest item kept or passed. */
   maxBytes: number;
@@ -99,6 +118,18 @@ export interface Config {
  *   8 — a socket that lived through a code change (Cloudflare keeps hibernated sockets) gets the
  *       id it lacked under version 1; before, two such sockets looked like one and calls through
  *       the server went silent
+ *   9 — a message waits until the one it is for says «got» (a phone frozen asleep keeps its socket
+ *       open and loses what came there); op ping is answered without waking the server; what a
+ *       socket listens to is kept in storage, not with the socket (2 KB at most there); /dav sends
+ *       nothing to an IP address or to itself, only the owner reaches Cloudflare's API, and only
+ *       signed code goes there; a friend alone in a call room no longer holds updates back
+ *  10 — a revoked key's open sockets close at once; a fresh server's page gives a one-time code
+ *       once, and only that code claims the server; a CORS preflight is answered only for the
+ *       app's own address, a trial deploy of its Pages project and a developer's localhost (others
+ *       get the bare 404 of an empty address); messages wait for an offline recipient by default
+ *       (saved settings move once), up to 7 days; a key other than the owner's has a quota (bytes,
+ *       copies a day, sends and listens a minute, changes of what it listens to, relay REQ and
+ *       CLOSE included, a minute and a day); copies for an asleep phone have room of their own
  */
 /** How a deployment installs new code (Cloudflare API, or a file next to the Node server). */
 export interface Updater {
@@ -109,10 +140,10 @@ export interface Updater {
   install(code: Uint8Array, version: number, proof: { sig: string; key: string }): Promise<void>;
 }
 
-export const SERVER_VERSION = 8;
+export const SERVER_VERSION = 10;
 export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'self-update'];
 
-export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
+export const DEFAULT_CONFIG: Config = { mode: 'wait', v: 2, keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
 
 /** Room of a call pipe: 16 random bytes in hex. */
 const ROOM = /^[0-9a-f]{32}$/;
@@ -132,11 +163,65 @@ interface Kept {
   data: string;
   at: number;
   bytes: number;
+  /** Kept only until the one it is for says «got» (the server does not keep messages otherwise). */
+  fly?: boolean;
+  /** The sender's key (hash), when not the owner: its quota (see KEY_BYTES). */
+  by?: string;
 }
+
+/**
+ * What one key other than the owner's may use (the council's v10 review, В2): every contact of the
+ * owner has a key, and copies live up to 7 days. Bytes kept at once, copies kept a day (each is a few
+ * writes: Cloudflare's free plan allows 100 000 a day), sends and listens a minute.
+ */
+export const KEY_BYTES = 10 * 1024 * 1024;
+export const KEY_KEPT_PER_DAY = 3_000;
+export const KEY_SENDS_PER_MINUTE = 300;
+export const KEY_LISTENS_PER_MINUTE = 12;
+/**
+ * Changes of what a key's sockets listen to (a «listen» to other boxes, a relay REQ or CLOSE with
+ * other filters) written to storage as rows, a minute (the council's v10 review: relay requests went
+ * round the quotas): at most 17 280 rows a day from one key. Over it the change still takes effect
+ * and is never refused (a relay client changes its tags every minute and must not go deaf): it is
+ * written with the first write the quota allows, and carried in the socket's own record meanwhile
+ * if it fits. Memory only: a server asleep forgets the count.
+ */
+export const KEY_LISTEN_WRITES_PER_MINUTE = 12;
+/** What a socket's own record may carry, in bytes (Cloudflare: 16 384 for serializeAttachment), with room to spare. */
+const SOCK_RECORD_MAX = 12_000;
+/** Copies of what went to someone online (a phone that fell asleep) have room of their own, apart from what waits for someone offline. */
+export const FLY_RESERVE = 50 * 1024 * 1024;
+
+interface KeyUse {
+  bytes: number;
+  day: number;
+  kept: number;
+}
+
+/** The longest any message stays on a server (the user's decision: up to 7 days, mine or a friend's). */
+export const KEEP_DAYS_MAX = 7;
+/**
+ * A message delivered live on a server that does not keep messages: kept this long for a «got» (a
+ * phone asleep, even for days, still gets what its frozen socket was handed).
+ */
+const FLY_MS = KEEP_DAYS_MAX * 86_400_000;
+/** The most storage reads one «got» may cause. */
+const GOT_READS = 64;
+/** A call room counts as a call (holds an update back) while frames went through it this recently. */
+const ROOM_BUSY_MS = 30_000;
 
 interface NostrFilter {
   kinds?: number[];
   '#t'?: string[];
+}
+
+/** A filter this relay serves: a non-empty list of labels (strings); kinds, if given, a list of numbers. */
+function validFilter(f: unknown): f is NostrFilter {
+  if (!f || typeof f !== 'object') return false;
+  const t = (f as NostrFilter)['#t'];
+  const k = (f as NostrFilter).kinds;
+  if (!Array.isArray(t) || t.length === 0 || !t.every((x) => typeof x === 'string')) return false;
+  return k === undefined || (Array.isArray(k) && k.every((x) => typeof x === 'number'));
 }
 
 const BOX = /^[0-9a-f]{32,64}$/;
@@ -159,8 +244,8 @@ function randomId(): string {
  */
 export function upgradeMeta(meta: SockMeta | null | undefined): SockMeta | null {
   if (!meta || typeof meta !== 'object') return null;
-  if (typeof meta.id === 'string' && meta.id && Array.isArray(meta.boxes)) return null;
-  return { ...meta, id: typeof meta.id === 'string' && meta.id ? meta.id : randomId(), boxes: Array.isArray(meta.boxes) ? meta.boxes : [] };
+  if (typeof meta.id === 'string' && meta.id) return null;
+  return { ...meta, id: randomId() };
 }
 
 export class Hub {
@@ -172,6 +257,8 @@ export class Hub {
   features: { turn: boolean; updater?: Updater; releaseKey?: string; releaseBackupKey?: string };
   /** Pipe traffic per key in the current minute (memory only: a restart forgets it). */
   private pipeUse = new Map<string, { minute: number; bytes: number }>();
+  /** Sends and listens per key in the current minute (memory only). */
+  private rate = new Map<string, { minute: number; sends: number; listens: number; writes: number }>();
 
   constructor(store: Store, sockets: () => Iterable<Sock>, now: () => number = () => Date.now(), features: { turn: boolean; updater?: Updater; releaseKey?: string; releaseBackupKey?: string } = { turn: false }) {
     this.store = store;
@@ -187,6 +274,11 @@ export class Hub {
   }
 
   /** The release keys in force: built in, unless the backup key has replaced them since. */
+  /** For /dav: whether this request to Cloudflare's API may go (see cfDavOk). */
+  async davOk(target: URL, method: string, body: ArrayBuffer | undefined, type: string | null, release: string | null): Promise<boolean> {
+    return cfDavOk(target, method, body, type, release, await this.releaseKeys());
+  }
+
   private async releaseKeys(): Promise<ReleaseKeys> {
     const k = await this.store.get<ReleaseKeys & { seq: number }>('releaseKeys');
     if (k && HEX32.test(k.primary) && HEX32.test(k.backup)) return k;
@@ -211,7 +303,38 @@ export class Hub {
   }
 
   async config(): Promise<Config> {
-    return { ...DEFAULT_CONFIG, ...((await this.store.get<Partial<Config>>('config')) ?? {}) };
+    const stored = await this.store.get<Partial<Config>>('config');
+    let c: Config = { ...DEFAULT_CONFIG, ...(stored ?? {}) };
+    // Settings saved before version 10: messages now wait for an offline recipient (the user's
+    // decision), once; the owner can switch it off again.
+    if (stored && !stored.v) {
+      c = { ...c, mode: 'wait', v: 2 };
+      await this.store.put('config', c);
+      // Copies for an asleep phone now have their own room: the totals counted again, once.
+      let bytes = 0;
+      let fly = 0;
+      for (const k of (await this.store.list<Kept>('msg:')).values()) k.fly ? (fly += k.bytes) : (bytes += k.bytes);
+      await this.store.put('bytes', bytes);
+      await this.store.put('flyBytes', fly);
+    }
+    // A server set to 14 or 30 days before version 10 keeps at most 7 now.
+    return { ...c, keepDays: Math.min(c.keepDays, KEEP_DAYS_MAX) };
+  }
+
+  /** Another send or listen by this key this minute; false: too many. The owner is not counted. */
+  private within(meta: SockMeta, what: 'sends' | 'listens' | 'writes'): boolean {
+    if (meta.role === 'owner') return true;
+    const minute = Math.floor(this.now() / 60_000);
+    let r = this.rate.get(meta.key);
+    if (!r) this.rate.set(meta.key, (r = { minute, sends: 0, listens: 0, writes: 0 }));
+    if (r.minute !== minute) Object.assign(r, { minute, sends: 0, listens: 0, writes: 0 });
+    if (what === 'writes') {
+      if (r.writes >= KEY_LISTEN_WRITES_PER_MINUTE) return false;
+      r.writes++;
+      return true;
+    }
+    r[what]++;
+    return r[what] <= (what === 'sends' ? KEY_SENDS_PER_MINUTE : KEY_LISTENS_PER_MINUTE);
   }
 
   /** Who this key is; null = not a valid key (answer 404). */
@@ -234,7 +357,72 @@ export class Hub {
 
   /** A socket has just been accepted: nothing to do until it says what it listens to. */
   newMeta(kind: 'hub' | 'nostr', who: { hash: string; role: Role }): SockMeta {
-    return { kind, id: randomId(), key: who.hash, role: who.role, boxes: [], ...(kind === 'nostr' ? { subs: {} } : {}) };
+    return { kind, id: randomId(), key: who.hash, role: who.role };
+  }
+
+  private listening = new Map<string, Listening>();
+  /** When frames last went through each call room. */
+  private roomAt = new Map<string, number>();
+
+  private async listensOf(s: Sock): Promise<Listening> {
+    const id = s.meta.id ?? '';
+    let l = this.listening.get(id);
+    if (!l) {
+      const carried = s.meta.boxes || s.meta.subs ? { boxes: s.meta.boxes ?? [], subs: s.meta.subs ?? {} } : undefined;
+      l = carried ?? (id ? await this.store.get<Listening>('sock:' + id) : undefined) ?? { boxes: [], subs: {} };
+      if (id) this.listening.set(id, l);
+    }
+    return l;
+  }
+
+  /** Sockets whose latest change is not in storage yet (the key was over its quota of writes). */
+  private unwritten = new Set<string>();
+
+  /**
+   * What the socket listens to changes. It takes effect at once and is never refused: a socket that
+   * listens to nothing would miss what comes (a relay client ignores CLOSED). Storage is written
+   * within the key's quota of writes (Cloudflare's free plan allows 100 000 written rows a day);
+   * over it, the change waits for the first write the quota allows (flushListens), and meanwhile it
+   * is carried in the socket's own record if it fits there (2 KB), for a server that sleeps. At
+   * worst, after a sleep, a socket listens to what it listened to a minute ago, until its next change.
+   */
+  private async setListens(s: Sock, l: Listening): Promise<void> {
+    if (!s.meta.id) s.meta = { ...s.meta, id: randomId() };
+    const id = s.meta.id!;
+    const had = this.listening.get(id);
+    // A relay client sends the same REQ again and again: nothing to write.
+    if (had && JSON.stringify(had) === JSON.stringify(l)) return;
+    this.listening.set(id, l);
+    if (!this.within(s.meta, 'writes')) {
+      this.unwritten.add(id);
+      const meta = { ...s.meta, boxes: l.boxes, subs: l.subs };
+      if (new TextEncoder().encode(JSON.stringify(meta)).length <= SOCK_RECORD_MAX) {
+        s.meta = meta;
+        s.save(meta);
+      }
+      return;
+    }
+    await this.writeListens(s, l);
+  }
+
+  private async writeListens(s: Sock, l: Listening): Promise<void> {
+    this.unwritten.delete(s.meta.id!);
+    await this.store.put('sock:' + s.meta.id, l);
+    // Carried in the socket's own record (an old socket, or a change over the quota): small again.
+    if (s.meta.boxes || s.meta.subs) {
+      const { boxes: _b, subs: _s, ...rest } = s.meta;
+      s.meta = rest;
+    }
+    s.save(s.meta);
+  }
+
+  /** A change that waited for the quota is written with the first write the quota allows. */
+  private async flushListens(s: Sock): Promise<void> {
+    const id = s.meta.id;
+    if (!id || !this.unwritten.has(id)) return;
+    const l = this.listening.get(id);
+    if (!l) return void this.unwritten.delete(id);
+    if (this.within(s.meta, 'writes')) await this.writeListens(s, l);
   }
 
   /** The key may have been revoked since the socket opened. */
@@ -261,8 +449,22 @@ export class Hub {
     return this.now() - born < SETUP_MS;
   }
 
+  /**
+   * The one-time code that claims a fresh server (the council's audit, stage 0): made when the setup
+   * page is first shown and put only into that page's link back to the app. The page shows it once;
+   * whoever opens it later gets no code. Null: shown already, or claimed.
+   */
+  async claimCode(): Promise<string | null> {
+    if ((await this.store.get('owner')) || (await this.store.get('claimShown'))) return null;
+    const code = randomId() + randomId();
+    await this.store.put('claimShown', this.now());
+    await this.store.put('claimHash', await sha256hex(code));
+    return code;
+  }
+
   async onMessage(sock: Sock, text: string): Promise<void> {
     if (sock.meta.kind === 'nostr') return this.onNostr(sock, text);
+    await this.flushListens(sock);
     let m: Record<string, unknown>;
     try {
       m = JSON.parse(text);
@@ -276,17 +478,25 @@ export class Hub {
     if (sock.meta.role === 'unclaimed') {
       if (m.op !== 'claim') return reply({ op: 'error', ref, error: 'unclaimed' });
       if (await this.store.get('owner')) return reply({ op: 'error', ref, error: 'taken' });
+      // Once the setup page gave out its code, only that code claims the server. A server whose page
+      // was never shown (set up by hand) is claimed by the first app, as before.
+      const want = await this.store.get<string>('claimHash');
+      if (want && (typeof m.code !== 'string' || (await sha256hex(m.code)) !== want)) return reply({ op: 'error', ref, error: 'code' });
       await this.store.put('owner', sock.meta.key);
+      await this.store.delete('claimHash');
       sock.meta = { ...sock.meta, role: 'owner' };
       sock.save(sock.meta);
       return reply({ op: 'claimed', ref });
     }
 
     switch (m.op) {
+      // The app's heartbeat (Cloudflare answers the bare {"op":"ping"} itself, without waking the server).
+      case 'ping':
+        return reply({ op: 'pong', ref });
       case 'hello': {
         // Everyone learns whether messages wait here (and how long): the app shows it plainly.
         const cfg = await this.config();
-        return reply({ op: 'hello', ref, version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, update: sock.meta.role === 'owner' ? await this.updateInfo() : undefined, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
+        return reply({ op: 'hello', ref, now: this.now(), version: SERVER_VERSION, caps: SERVER_CAPS, role: sock.meta.role, config: sock.meta.role === 'owner' ? cfg : undefined, turn: this.features.turn, update: sock.meta.role === 'owner' ? await this.updateInfo() : undefined, wait: cfg.mode === 'wait', keepDays: cfg.keepDays, maxBytes: cfg.maxBytes });
       }
       case 'pipe': {
         const room = typeof m.room === 'string' && ROOM.test(m.room) ? m.room : null;
@@ -314,30 +524,36 @@ export class Hub {
         return;
       }
       case 'listen': {
+        if (!this.within(sock.meta, 'listens')) return reply({ op: 'error', ref, error: 'busy' });
         const boxes = Array.isArray(m.boxes) ? m.boxes.filter((b): b is string => typeof b === 'string' && BOX.test(b)).slice(0, MAX_BOXES) : [];
-        sock.meta = { ...sock.meta, boxes };
-        sock.save(sock.meta);
-        // Whatever waited for these boxes.
-        await this.cleanup();
+        await this.setListens(sock, { ...(await this.listensOf(sock)), boxes });
+        // Whatever waited for these boxes, before anything old is cleared away: what is handed out
+        // here is gone only after «got».
         for (const box of boxes) {
           // In the order they came: a message before the parts of its file.
-        const kept = [...(await this.store.list<Kept>(`msg:${box}:`)).values()].sort((a, b) => a.at - b.at);
-        for (const k of kept) reply({ op: 'msg', id: k.id, box: k.box, data: k.data });
+          const kept = [...(await this.store.list<Kept>(`msg:${box}:`)).values()].sort((a, b) => a.at - b.at);
+          for (const k of kept) reply({ op: 'msg', id: k.id, box: k.box, data: k.data });
         }
-        return reply({ op: 'listening', ref, n: boxes.length });
+        reply({ op: 'listening', ref, n: boxes.length });
+        await this.cleanup(boxes);
+        return;
       }
       case 'send':
-        return reply({ op: 'sent', ref, status: await this.send(m.box, m.data, m.store === true) });
+        if (!this.within(sock.meta, 'sends')) return reply({ op: 'sent', ref, status: 'refused' });
+        return reply({ op: 'sent', ref, status: await this.send(m.box, m.data, m.store === true, sock.meta.role === 'owner' ? undefined : sock.meta.key) });
       case 'got': {
-        const ids = Array.isArray(m.ids) ? m.ids.filter((x): x is string => typeof x === 'string').slice(0, 500) : [];
-        for (const box of sock.meta.boxes) {
+        // One «got» costs at most GOT_READS reads of storage: with its box (apps of version 10+) only
+        // that box is looked at; without it (older apps) the ids are few and the scan stops at the cap.
+        const listening = (await this.listensOf(sock)).boxes;
+        const boxes = typeof m.box === 'string' ? (listening.includes(m.box) ? [m.box] : []) : listening;
+        const ids = Array.isArray(m.ids) ? m.ids.filter((x): x is string => typeof x === 'string' && x.length <= 40).slice(0, typeof m.box === 'string' ? GOT_READS : 8) : [];
+        let reads = 0;
+        for (const box of boxes) {
           for (const id of ids) {
+            if (++reads > GOT_READS) return;
             const k = `msg:${box}:${id}`;
             const kept = await this.store.get<Kept>(k);
-            if (kept) {
-              await this.store.delete(k);
-              await this.addBytes(-kept.bytes);
-            }
+            if (kept) await this.drop(k, kept);
           }
         }
         return;
@@ -370,12 +586,27 @@ export class Hub {
       case 'revoke': {
         const row = typeof m.hash === 'string' ? await this.store.get<KeyRow>('key:' + m.hash) : undefined;
         if (row && member && row.by !== sock.meta.key) return reply({ op: 'error', ref, error: 'not yours' });
-        if (row) await this.store.put('key:' + row.hash, { ...row, revoked: this.now() });
+        if (row) {
+          await this.store.put('key:' + row.hash, { ...row, revoked: this.now() });
+          // A revoked key's open sockets go at once (and those of keys it made), not when they next
+          // send something: a socket that only listens kept getting messages before.
+          const made = new Set([...(await this.store.list<KeyRow>('key:')).values()].filter((r) => r.by === row.hash).map((r) => r.hash));
+          for (const s of [...this.sockets()]) {
+            if (s.meta.key !== row.hash && !made.has(s.meta.key)) continue;
+            s.send(JSON.stringify({ op: 'error', error: 'revoked' }));
+            this.gone(s);
+            s.close?.(4003, 'revoked');
+          }
+        }
         return reply({ op: 'ok', ref });
       }
       case 'update-check': {
         // Before the owner's app puts new code in (through /dav on Cloudflare): not while a call is on.
-        const inCall = [...this.sockets()].some((s) => (s.meta.rooms?.length ?? 0) > 0);
+        // A call: two or more in a room, and frames going through it. One person alone in a room
+        // (a friend who joined and stayed) does not hold the update back.
+        const now = this.now();
+        const socks = [...this.sockets()];
+        const inCall = [...this.roomAt].some(([room, at]) => now - at < ROOM_BUSY_MS && socks.filter((s) => s.meta.rooms?.includes(room)).length >= 2);
         return reply({ op: 'update-check', ref, busy: inCall || this.installing });
       }
       case 'update-nonce': {
@@ -435,11 +666,12 @@ export class Hub {
         const cur = await this.config();
         const c = (m.config ?? {}) as Partial<Config>;
         const next: Config = {
+          v: 2,
           pipe: typeof c.pipe === 'boolean' ? c.pipe : cur.pipe,
           turnPerDay: typeof c.turnPerDay === 'number' ? Math.min(Math.max(0, Math.round(c.turnPerDay)), 1000) : cur.turnPerDay,
           turnTtl: typeof c.turnTtl === 'number' ? Math.min(Math.max(600, Math.round(c.turnTtl)), 48 * 3600) : cur.turnTtl,
           mode: c.mode === 'wait' ? 'wait' : c.mode === 'nostore' ? 'nostore' : cur.mode,
-          keepDays: typeof c.keepDays === 'number' ? Math.min(Math.max(1, c.keepDays), 30) : cur.keepDays,
+          keepDays: typeof c.keepDays === 'number' ? Math.min(Math.max(1, c.keepDays), KEEP_DAYS_MAX) : Math.min(cur.keepDays, KEEP_DAYS_MAX),
           maxBytes: typeof c.maxBytes === 'number' ? Math.min(Math.max(1024, c.maxBytes), 1024 * 1024) : cur.maxBytes,
           totalBytes: typeof c.totalBytes === 'number' ? Math.min(Math.max(1024 * 1024, c.totalBytes), 1024 * 1024 * 1024) : cur.totalBytes,
         };
@@ -457,8 +689,14 @@ export class Hub {
 
   /** A socket closed (or a frozen phone dropped): the others in its call rooms learn it at once. */
   gone(sock: Sock): void {
+    const id = sock.meta.id;
+    if (id) {
+      this.listening.delete(id);
+      void this.store.delete('sock:' + id).catch(() => {});
+    }
+    // why 'gone': the socket dropped, not a hang-up; the app waits a few seconds for it to come back.
     for (const room of sock.meta.rooms ?? []) {
-      for (const s of this.sockets()) if (s.meta.id !== sock.meta.id && s.meta.rooms?.includes(room)) s.send(JSON.stringify({ op: 'pipe-left', room }));
+      for (const s of this.sockets()) if (s.meta.id !== sock.meta.id && s.meta.rooms?.includes(room)) s.send(JSON.stringify({ op: 'pipe-left', room, why: 'gone' }));
     }
   }
 
@@ -474,6 +712,8 @@ export class Hub {
     const use = this.pipeUse.get(sock.meta.key);
     if (!use || use.minute !== minute) this.pipeUse.set(sock.meta.key, { minute, bytes: bytes.length });
     else if ((use.bytes += bytes.length) > PIPE_PER_MINUTE) return;
+    this.roomAt.set(room, this.now());
+    if (this.roomAt.size > 200) for (const [r, at] of this.roomAt) if (this.now() - at > ROOM_BUSY_MS) this.roomAt.delete(r);
     for (const s of this.sockets()) if (s.meta.id !== sock.meta.id && s.meta.rooms?.includes(room)) s.sendBytes?.(bytes);
   }
 
@@ -490,55 +730,93 @@ export class Hub {
     return true;
   }
 
-  /** Live to every socket listening on the box; else kept if the mode and the sender allow it. */
-  async send(box: unknown, data: unknown, store: boolean): Promise<'live' | 'stored' | 'offline' | 'refused'> {
+  /**
+   * Live to every socket listening on the box. A message (store) is also kept until the one it is for
+   * says «got»: a phone frozen asleep keeps its socket open, and what came there is lost when it wakes
+   * on a new socket. Where messages wait (mode wait), it is kept for keepDays; otherwise only for a
+   * while after it went out live, and never for someone who is not there.
+   */
+  async send(box: unknown, data: unknown, store: boolean, by?: string): Promise<'live' | 'stored' | 'offline' | 'refused'> {
     if (typeof box !== 'string' || !BOX.test(box) || typeof data !== 'string') return 'refused';
     const cfg = await this.config();
     if (data.length > cfg.maxBytes) return 'refused';
     const id = randomId();
-    let live = false;
-    for (const s of this.sockets()) {
-      if (s.meta.kind === 'hub' && s.meta.boxes.includes(box)) {
-        s.send(JSON.stringify({ op: 'msg', id, box, data, live: true }));
-        live = true;
-      }
+    const to: Sock[] = [];
+    for (const s of this.sockets()) if (s.meta.kind === 'hub' && (await this.listensOf(s)).boxes.includes(box)) to.push(s);
+    const live = to.length > 0;
+    let kept = false;
+    if (store && (live || cfg.mode === 'wait')) {
+      // What went to someone online is a copy for a phone that fell asleep: room of its own, so
+      // what waits for someone offline can not push it out.
+      const fly = live;
+      const room = fly ? FLY_RESERVE : cfg.totalBytes;
+      const total = (await this.store.get<number>(fly ? 'flyBytes' : 'bytes')) ?? 0;
+      const use = by ? await this.keyUse(by) : null;
+      const keyOk = !use || (use.bytes + data.length <= Math.min(KEY_BYTES, cfg.totalBytes / 4) && use.kept < KEY_KEPT_PER_DAY);
+      if (total + data.length <= room && keyOk) {
+        await this.store.put(`msg:${box}:${id}`, { id, box, data, at: this.now(), bytes: data.length, ...(fly ? { fly: true } : {}), ...(by ? { by } : {}) } satisfies Kept);
+        await this.addBytes(data.length, fly);
+        if (use && by) await this.store.put('use:' + by, { ...use, bytes: use.bytes + data.length, kept: use.kept + 1 } satisfies KeyUse);
+        kept = true;
+      } else if (!live) return 'refused';
     }
+    for (const s of to) s.send(JSON.stringify({ op: 'msg', id, box, data, live: true }));
     if (live) return 'live';
-    if (!store || cfg.mode !== 'wait') return 'offline';
-    const total = (await this.store.get<number>('bytes')) ?? 0;
-    if (total + data.length > cfg.totalBytes) return 'refused';
-    await this.store.put(`msg:${box}:${id}`, { id, box, data, at: this.now(), bytes: data.length } satisfies Kept);
-    await this.addBytes(data.length);
-    return 'stored';
+    return kept ? 'stored' : 'offline';
   }
 
-  private async addBytes(n: number): Promise<void> {
-    const total = Math.max(0, ((await this.store.get<number>('bytes')) ?? 0) + n);
-    await this.store.put('bytes', total);
+  private async addBytes(n: number, fly = false): Promise<void> {
+    const name = fly ? 'flyBytes' : 'bytes';
+    const total = Math.max(0, ((await this.store.get<number>(name)) ?? 0) + n);
+    await this.store.put(name, total);
+  }
+
+  /** This key's use today (bytes kept now, copies kept today). */
+  private async keyUse(by: string): Promise<KeyUse> {
+    const day = Math.floor(this.now() / 86_400_000);
+    const u = await this.store.get<KeyUse>('use:' + by);
+    return u ? (u.day === day ? u : { ...u, day, kept: 0 }) : { bytes: 0, day, kept: 0 };
+  }
+
+  /** A kept copy gone (picked up or expired): its room comes back, to the server and to its sender's key. */
+  private async drop(k: string, kept: Kept): Promise<void> {
+    await this.store.delete(k);
+    await this.addBytes(-kept.bytes, !!kept.fly);
+    if (kept.by) {
+      const u = await this.store.get<KeyUse>('use:' + kept.by);
+      if (u) await this.store.put('use:' + kept.by, { ...u, bytes: Math.max(0, u.bytes - kept.bytes) });
+    }
   }
 
   /** Not picked up in time: deleted. */
-  async cleanup(): Promise<void> {
+  async cleanup(handed: string[] = []): Promise<void> {
     const cfg = await this.config();
     const today = Math.floor(this.now() / 86_400_000);
     for (const k of (await this.store.list('turn:')).keys()) if (Number(k.slice(k.lastIndexOf(':') + 1)) < today) await this.store.delete(k);
-    const limit = this.now() - cfg.keepDays * 86_400_000;
+    const limit = this.now() - Math.min(cfg.keepDays, KEEP_DAYS_MAX) * 86_400_000;
+    const flyLimit = this.now() - FLY_MS;
     for (const [k, kept] of await this.store.list<Kept>('msg:')) {
-      if (kept.at < limit) {
-        await this.store.delete(k);
-        await this.addBytes(-kept.bytes);
-      }
+      // A copy just handed out on a socket stays until its «got» (or the next cleanup).
+      if (handed.includes(kept.box)) continue;
+      if (kept.at < limit || (kept.fly && kept.at < flyLimit)) await this.drop(k, kept);
     }
+    // What closed sockets listened to (a socket can go without a close, as when the server restarts).
+    const live = new Set([...this.sockets()].map((x) => x.meta.id));
+    for (const s of this.sockets()) await this.flushListens(s);
+    for (const k of (await this.store.list('sock:')).keys()) if (!live.has(k.slice(5))) await this.store.delete(k);
   }
 
   async wipe(): Promise<void> {
     for (const k of (await this.store.list('msg:')).keys()) await this.store.delete(k);
+    for (const k of (await this.store.list('use:')).keys()) await this.store.delete(k);
     await this.store.put('bytes', 0);
+    await this.store.put('flyBytes', 0);
   }
 
   // ---- private Nostr relay: ephemeral events only, nothing kept ----------------------------------
 
   async onNostr(sock: Sock, text: string): Promise<void> {
+    await this.flushListens(sock);
     let m: unknown[];
     try {
       m = JSON.parse(text);
@@ -549,18 +827,20 @@ export class Hub {
     const send = (o: unknown) => sock.send(JSON.stringify(o));
     if (!(await this.stillValid(sock)) || sock.meta.role === 'unclaimed') return send(['NOTICE', 'restricted']);
     if (m[0] === 'REQ' && typeof m[1] === 'string') {
-      const filters = (m.slice(2) as NostrFilter[]).filter((f) => f && typeof f === 'object').slice(0, 10);
-      const subs = { ...(sock.meta.subs ?? {}), [m[1]]: filters };
+      // Only what this relay is for: events by label. A filter without labels (or with a label or a
+      // kind that is not a list) matches nothing here; the REQ is still answered (old apps, probes).
+      const filters = (m.slice(2) as NostrFilter[]).filter(validFilter).slice(0, 10);
+      const l = await this.listensOf(sock);
+      const subs = { ...l.subs, [m[1]]: filters };
       if (Object.keys(subs).length > 20) return send(['CLOSED', m[1], 'too many subscriptions']);
-      sock.meta = { ...sock.meta, subs };
-      sock.save(sock.meta);
+      await this.setListens(sock, { ...l, subs });
       return send(['EOSE', m[1]]);
     }
     if (m[0] === 'CLOSE' && typeof m[1] === 'string') {
-      const subs = { ...(sock.meta.subs ?? {}) };
+      const l = await this.listensOf(sock);
+      const subs = { ...l.subs };
       delete subs[m[1]];
-      sock.meta = { ...sock.meta, subs };
-      sock.save(sock.meta);
+      await this.setListens(sock, { ...l, subs });
       return;
     }
     if (m[0] === 'EVENT' && m[1] && typeof m[1] === 'object') {
@@ -571,8 +851,9 @@ export class Hub {
       const tags = new Set((ev.tags ?? []).filter((t) => t[0] === 't').map((t) => t[1]));
       for (const s of this.sockets()) {
         if (s.meta.kind !== 'nostr') continue;
-        for (const [sub, filters] of Object.entries(s.meta.subs ?? {})) {
-          const match = filters.some((f) => (!f.kinds || f.kinds.includes(ev.kind!)) && (!f['#t'] || f['#t'].some((t) => tags.has(t))));
+        for (const [sub, filters] of Object.entries((await this.listensOf(s)).subs)) {
+          // (Filters stored before version 10 are checked again: one without labels matches nothing.)
+          const match = filters.some((f) => validFilter(f) && (!f.kinds || f.kinds.includes(ev.kind!)) && f['#t']!.some((t) => tags.has(t)));
           if (match) s.send(JSON.stringify(['EVENT', sub, ev]));
         }
       }
@@ -668,23 +949,52 @@ export function keyFromProtocols(header: string | null | undefined): string | nu
   return null;
 }
 
-/** The link that brings a fresh server's address back into the app (the app then claims it). */
-export function setupLink(appUrl: string, origin: string): string {
-  return `${appUrl.split('#')[0]}#srv=${encodeURIComponent(origin)}&own=1`;
+/**
+ * A CORS preflight carries no key, so it can not be checked like a request. It is answered only for
+ * the app's own address (APP_URL); anyone else gets the same bare 404 as an empty address, so a
+ * scan can not tell a Capi server by its answer (the council's audit, stage 0). Without APP_URL
+ * (a local server) every origin is answered.
+ */
+export function preflightOk(origin: string | null | undefined, appUrl: string | undefined): boolean {
+  if (!appUrl) return true;
+  if (!origin) return false;
+  try {
+    const app = new URL(appUrl);
+    const o = new URL(origin);
+    if (o.origin === app.origin) return true;
+    // The app being built on the developer's computer (the council's v10 review, В6).
+    if (o.protocol === 'http:' && (o.hostname === 'localhost' || o.hostname === '127.0.0.1')) return true;
+    // A trial deploy of the same Pages project (<id>.<project>.pages.dev): only its owner can put one there.
+    return o.protocol === 'https:' && app.hostname.endsWith('.pages.dev') && o.hostname.endsWith('.' + app.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** The link that brings a fresh server's address back into the app, with the one-time code (the app then claims it). */
+export function setupLink(appUrl: string, origin: string, code: string): string {
+  return `${appUrl.split('#')[0]}#srv=${encodeURIComponent(origin)}&own=1&c=${encodeURIComponent(code)}`;
 }
 
 /** A tiny page with one button; no names that would tell what the server is for. */
-export function setupPage(appUrl: string, origin: string): string {
-  const link = setupLink(appUrl, origin).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+export function setupPage(appUrl: string, origin: string, code: string | null): string {
+  if (!code)
+    return `<!doctype html><html lang="uk"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Готово</title>
+<body style="font:18px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#f6f7f9;color:#1b1d21">
+<main style="max-width:26em;padding:24px;text-align:center"><h1 style="font-size:1.4em">Посилання вже показано</h1>
+<p>Цю сторінку можна відкрити лише раз: посилання в застосунок працює для того, хто відкрив її першим.</p>
+<p style="font-size:.95em">Якщо це був не ти, видали цей сервер у Cloudflare і розгорни новий.</p></main></body></html>`;
+  const full = setupLink(appUrl, origin, code);
+  const link = full.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
   return `<!doctype html><html lang="uk"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Готово</title>
 <body style="font:18px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#f6f7f9;color:#1b1d21">
 <main style="max-width:26em;padding:24px;text-align:center"><h1 style="font-size:1.4em">Сервер готовий</h1>
 <p>Натисни кнопку: застосунок відкриється і підключить цей сервер як твій.</p>
 <p><a href="${link}" style="display:inline-block;padding:14px 24px;border-radius:12px;background:#3a5bd9;color:#fff;text-decoration:none;font-weight:600">Повернутися в застосунок</a></p>
-<p style="font-size:.95em">Застосунок на iPhone відкрито з екрана «Додому»? Кнопка відкриє Safari, а не його. Тоді скопіюй адресу й встав її в застосунку: Налаштування → «Сервер для зв’язку» → «Вставити адресу».</p>
-<p><code id="a" style="display:block;padding:10px;border-radius:8px;background:#fff;border:1px solid #ccd;word-break:break-all;font-size:.85em">${origin.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code>
-<button onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('a').textContent).then(function(){this.textContent='Скопійовано'}.bind(this))" style="margin-top:8px;padding:10px 18px;border-radius:10px;border:1px solid #3a5bd9;background:#fff;color:#3a5bd9;font:inherit">Скопіювати адресу</button></p>
-<p style="font-size:.85em;color:#666">Сторінка працює лише до першого підключення і не довше доби.</p></main></body></html>`;
+<p style="font-size:.95em">Застосунок на iPhone відкрито з екрана «Додому»? Кнопка відкриє Safari, а не його. Тоді скопіюй посилання й встав його в застосунку: Налаштування → «Сервер для зв’язку» → «Вставити адресу».</p>
+<p><code id="a" style="display:block;padding:10px;border-radius:8px;background:#fff;border:1px solid #ccd;word-break:break-all;font-size:.85em">${full.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</code>
+<button onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('a').textContent).then(function(){this.textContent='Скопійовано'}.bind(this))" style="margin-top:8px;padding:10px 18px;border-radius:10px;border:1px solid #3a5bd9;background:#fff;color:#3a5bd9;font:inherit">Скопіювати посилання</button></p>
+<p style="font-size:.85em;color:#666">Сторінка показується лише раз. У посиланні — одноразовий код: сервер стане твоїм лише з ним. Нікому його не пересилай.</p></main></body></html>`;
 }
 
 // ---- WebDAV pass-through: for clouds that do not let a browser in (CORS) -----------------------------
@@ -701,15 +1011,52 @@ export const DAV_CORS: Record<string, string> = {
 /** A file through the server at most this big. */
 export const DAV_MAX_BYTES = 50 * 1024 * 1024;
 
-/** Only https addresses without a login inside; null otherwise. */
-export function davTarget(raw: string | null): URL | null {
+/** Cloudflare's API: only the owner's app goes there (to put in new code), and only for that. */
+export const CF_API_HOST = 'api.cloudflare.com';
+
+/**
+ * Only https addresses by name, without a login inside: never an IP address, a local name or this
+ * server itself (ownHost), so nobody reaches what only the server can reach. Null otherwise.
+ */
+export function davTarget(raw: string | null, ownHost = ''): URL | null {
   if (!raw) return null;
   try {
     const u = new URL(raw);
-    return u.protocol === 'https:' && !u.username && !u.password ? u : null;
+    if (u.protocol !== 'https:' || u.username || u.password) return null;
+    const h = u.hostname.toLowerCase().replace(/\.$/, '');
+    // «api.cloudflare.com.» is the same host: the name is made plain before every check that follows
+    // (owner only, signed code), so a trailing dot can not walk around them.
+    if (!h || h.endsWith('.')) return null;
+    u.hostname = h;
+    if (/^[\d.]+$/.test(h) || h.startsWith('[') || h.includes(':') || !h.includes('.')) return null;
+    if (h === 'localhost' || /\.(localhost|local|internal|home|lan|arpa)$/.test(h)) return null;
+    if (ownHost && (u.host.toLowerCase() === ownHost.toLowerCase() || h === ownHost.toLowerCase().replace(/:\d+$/, ''))) return null;
+    return u;
   } catch {
     return null;
   }
+}
+
+/** Reads a body, counting the bytes themselves (a Content-Length may lie): null past max. */
+export async function readLimited(body: ReadableStream<Uint8Array> | null, max: number): Promise<ArrayBuffer | null> {
+  if (!body) return new ArrayBuffer(0);
+  const parts: Uint8Array[] = [];
+  let n = 0;
+  const reader = body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) out.set(p, (at += p.length) - p.length);
+  return out.buffer;
 }
 
 /** The headers that go on to the cloud: WebDAV ones, and the cloud's own login from x-dav-auth. */
@@ -724,8 +1071,73 @@ export function davHeaders(get: (name: string) => string | null): Record<string,
   return out;
 }
 
-/** Only the owner and members (who use the server as their own) may pass files through. */
-export const davAllowed = (who: { role: Role } | null) => !!who && (who.role === 'owner' || who.role === 'member');
+/** Only the owner and members (who use the server as their own) may pass files through; Cloudflare's API, only the owner. */
+export const davAllowed = (who: { role: Role } | null, target?: URL | null) => !!who && (who.role === 'owner' || (who.role === 'member' && target?.hostname.toLowerCase() !== CF_API_HOST));
+
+const CF_SCRIPT_PUT = /^\/client\/v4\/accounts\/[0-9a-f]{32}\/workers\/scripts\/[a-z0-9-]{1,63}$/;
+
+/**
+ * What the owner's app may ask of Cloudflare's API through this server: reading (the token, the
+ * account), and putting in new code only if it is a release signed with the release key, not older
+ * than this server, with the metadata the app always sends. So a page that is not the real app, even
+ * holding the owner's key and token, cannot put other code on this server.
+ */
+/**
+ * The metadata of a code upload: only what the app itself sends (cfUpload), field by field. Anything
+ * more (migrations could delete the server's data, other bindings could hand it to someone) is refused.
+ */
+export function cfMetadataOk(md: unknown): boolean {
+  if (!md || typeof md !== 'object' || Array.isArray(md)) return false;
+  const o = md as Record<string, unknown>;
+  const allowed = new Set(['main_module', 'compatibility_date', 'bindings', 'keep_bindings', 'observability']);
+  if (Object.keys(o).some((k) => !allowed.has(k))) return false;
+  if (o.main_module !== 'worker.js') return false;
+  if (o.compatibility_date !== undefined && (typeof o.compatibility_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.compatibility_date))) return false;
+  if (o.observability !== undefined && JSON.stringify(o.observability) !== '{"enabled":false}') return false;
+  if (o.keep_bindings !== undefined) {
+    const kb = o.keep_bindings;
+    if (!Array.isArray(kb) || kb.length > 3 || new Set(kb).size !== kb.length || kb.some((x) => !['secret_text', 'plain_text', 'json'].includes(x as string))) return false;
+  }
+  if (!Array.isArray(o.bindings) || o.bindings.length < 1 || o.bindings.length > 2) return false;
+  let hub = 0;
+  let app = 0;
+  for (const b of o.bindings as Record<string, unknown>[]) {
+    if (!b || typeof b !== 'object') return false;
+    const keys = Object.keys(b).sort().join(',');
+    if (b.type === 'durable_object_namespace' && b.name === 'HUB' && b.class_name === 'CapiHub' && keys === 'class_name,name,type') hub++;
+    else if (b.type === 'plain_text' && b.name === 'APP_URL' && typeof b.text === 'string' && /^https:\/\/[\w.-]+(?::\d+)?\/[\w./-]*$/.test(b.text) && keys === 'name,text,type') app++;
+    else return false;
+  }
+  return hub === 1 && app <= 1;
+}
+
+export async function cfDavOk(target: URL, method: string, body: ArrayBuffer | undefined, type: string | null, release: string | null, keys: ReleaseKeys): Promise<boolean> {
+  if (target.hostname.toLowerCase() !== CF_API_HOST) return true;
+  if (method === 'GET' || method === 'HEAD') return true;
+  if (method !== 'PUT' || !CF_SCRIPT_PUT.test(target.pathname) || target.search || !body || !type?.startsWith('multipart/form-data')) return false;
+  const m = /^(\d{1,6})\.([A-Za-z0-9+/]{86}==)$/.exec(release ?? '');
+  if (!m || Number(m[1]) < SERVER_VERSION) return false;
+  let form: FormData;
+  try {
+    form = await new Response(body, { headers: { 'content-type': type } }).formData();
+  } catch {
+    return false;
+  }
+  // The whole form, not its first parts: exactly one metadata and one worker.js, nothing else.
+  const names = [...(form as unknown as { keys(): Iterable<string> }).keys()];
+  if (names.length !== 2 || !names.includes('metadata') || !names.includes('worker.js')) return false;
+  const code = form.get('worker.js');
+  const meta = form.get('metadata');
+  if (!code || typeof code === 'string' || !meta) return false;
+  try {
+    if (!cfMetadataOk(JSON.parse(typeof meta === 'string' ? meta : await meta.text()))) return false;
+  } catch {
+    return false;
+  }
+  const bytes = new Uint8Array(await code.arrayBuffer());
+  if (bytes.length > UPDATE_MAX_BYTES) return false;
+  return verifyRelease('worker', Number(m[1]), bytes, m[2], keys.primary);
+}
 
 // ---- self-update ------------------------------------------------------------------------------------
 // Updating the server without anyone's help (plan: «Автономне оновлення серверів „як AirPods“").
@@ -836,10 +1248,10 @@ export class CfFail extends Error {
 
 type CfAnswer<T> = { success?: boolean; result?: T; errors?: { message?: string }[] };
 
-async function call<T>(send: CfSend, token: string, method: string, path: string, why: CfError, body?: { bytes: ArrayBuffer; type: string }): Promise<T> {
+async function call<T>(send: CfSend, token: string, method: string, path: string, why: CfError, body?: { bytes: ArrayBuffer; type: string; release?: string }): Promise<T> {
   let r: { status: number; json(): Promise<unknown> };
   try {
-    r = await send(CF_API + path, { method, headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': body.type } : {}) }, body: body?.bytes });
+    r = await send(CF_API + path, { method, headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': body.type } : {}), ...(body?.release ? { 'x-capi-release': body.release } : {}) }, body: body?.bytes });
   } catch (e) {
     throw new CfFail('network', String(e));
   }
@@ -874,7 +1286,7 @@ export async function cfCheck(send: CfSend, token: string, script: string, accou
  * class and binding (the data stays: no migration is sent), secrets kept (TURN keys). Either it all
  * lands or nothing changes: a failed upload leaves the running version as it was.
  */
-export async function cfUpload(send: CfSend, o: { token: string; account: string; script: string; code: Uint8Array; appUrl?: string }): Promise<void> {
+export async function cfUpload(send: CfSend, o: { token: string; account: string; script: string; code: Uint8Array; appUrl?: string; release?: { version: number; sig: string } }): Promise<void> {
   // Nothing from outside goes into the path or a header unchecked; the metadata is fixed here.
   if (!cfTokenOk(o.token) || !cfAccountOk(o.account) || !scriptNameOk(o.script)) throw new CfFail('upload', 'form');
   const appUrl = o.appUrl && /^https:\/\/[\w.-]+(?::\d+)?\/[\w./-]*$/.test(o.appUrl) ? o.appUrl : undefined;
@@ -882,7 +1294,8 @@ export async function cfUpload(send: CfSend, o: { token: string; account: string
     main_module: 'worker.js',
     compatibility_date: COMPATIBILITY_DATE,
     bindings: [{ type: 'durable_object_namespace', name: 'HUB', class_name: 'CapiHub' }, ...(appUrl ? [{ type: 'plain_text', name: 'APP_URL', text: appUrl }] : [])],
-    keep_bindings: ['secret_text'],
+    // The owner's own settings stay: secrets (TURN) and plain values set by hand in the dashboard.
+    keep_bindings: ['secret_text', 'plain_text', 'json'],
     observability: { enabled: false },
   };
   const form = new FormData();
@@ -890,7 +1303,9 @@ export async function cfUpload(send: CfSend, o: { token: string; account: string
   form.append('worker.js', new Blob([o.code as BlobPart], { type: 'application/javascript+module' }), 'worker.js');
   const req = new Response(form);
   const type = req.headers.get('content-type') ?? 'multipart/form-data';
-  await call(send, o.token, 'PUT', `/accounts/${o.account}/workers/scripts/${o.script}`, 'upload', { bytes: await req.arrayBuffer(), type });
+  // The server (version 9 and later) checks this signature before it passes the code on.
+  const release = o.release ? `${o.release.version}.${o.release.sig}` : undefined;
+  await call(send, o.token, 'PUT', `/accounts/${o.account}/workers/scripts/${o.script}`, 'upload', { bytes: await req.arrayBuffer(), type, release });
 }
 
 /** The worker's name from its address on workers.dev (it is the script's name). */
