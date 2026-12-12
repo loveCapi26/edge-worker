@@ -4,7 +4,7 @@
 //   npx wrangler secret put CF_TURN_KEY_ID      — the key ID
 //   npx wrangler secret put CF_TURN_KEY_SECRET  — the key secret (API token)
 import { DurableObject } from 'cloudflare:workers';
-import { CfFail, cloudflareTurn, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, setupPage, type Sock, type SockMeta, type Store } from './hub';
+import { CfFail, cloudflareTurn, type Updater, DAV_CORS, DAV_MAX_BYTES, DAV_METHODS, davAllowed, davHeaders, davTarget, forwardPush, Hub, keyFromProtocols, setupPage, upgradeMeta, type Sock, type SockMeta, type Store } from './hub';
 
 interface Env {
   HUB: DurableObjectNamespace<CapiHub>;
@@ -55,8 +55,15 @@ export class CapiHub extends DurableObject<Env> {
   }
 
   private sock(ws: WebSocket): Sock {
+    // A socket from before the last code change may lack what this code needs (version 1: no id).
+    let meta = ws.deserializeAttachment() as SockMeta;
+    const up = upgradeMeta(meta);
+    if (up) {
+      meta = up;
+      ws.serializeAttachment(up);
+    }
     const s: Sock = {
-      meta: ws.deserializeAttachment() as SockMeta,
+      meta,
       send: (text) => {
         try {
           ws.send(text);

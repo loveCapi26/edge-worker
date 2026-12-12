@@ -96,6 +96,9 @@ export interface Config {
  *   7 — the Cloudflare token never reaches the server: the owner's app keeps it and puts the new
  *       code in through /dav itself; update-check says whether a call is on; update-token is gone
  *       and a token stored by version 5 or 6 (cfUpdate) is wiped at start
+ *   8 — a socket that lived through a code change (Cloudflare keeps hibernated sockets) gets the
+ *       id it lacked under version 1; before, two such sockets looked like one and calls through
+ *       the server went silent
  */
 /** How a deployment installs new code (Cloudflare API, or a file next to the Node server). */
 export interface Updater {
@@ -106,7 +109,7 @@ export interface Updater {
   install(code: Uint8Array, version: number, proof: { sig: string; key: string }): Promise<void>;
 }
 
-export const SERVER_VERSION = 7;
+export const SERVER_VERSION = 8;
 export const SERVER_CAPS = ['wait', 'wait-files', 'mode-live', 'pipe', 'pipe-left', 'self-update'];
 
 export const DEFAULT_CONFIG: Config = { mode: 'nostore', keepDays: 7, maxBytes: 64 * 1024, totalBytes: 50 * 1024 * 1024, pipe: true, turnPerDay: 20, turnTtl: 6 * 3600 };
@@ -146,6 +149,18 @@ export async function sha256hex(text: string): Promise<string> {
 
 function randomId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * What a socket carries, as the current code needs it. A socket that lived through a code change
+ * keeps what the old code saved (Cloudflare keeps hibernated sockets across a deploy): version 1
+ * saved no id, and two such sockets then looked like one (pipe-peer, pipe-left and call frames
+ * went nowhere). Null when nothing needs changing.
+ */
+export function upgradeMeta(meta: SockMeta | null | undefined): SockMeta | null {
+  if (!meta || typeof meta !== 'object') return null;
+  if (typeof meta.id === 'string' && meta.id && Array.isArray(meta.boxes)) return null;
+  return { ...meta, id: typeof meta.id === 'string' && meta.id ? meta.id : randomId(), boxes: Array.isArray(meta.boxes) ? meta.boxes : [] };
 }
 
 export class Hub {
